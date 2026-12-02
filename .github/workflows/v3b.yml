@@ -346,7 +346,7 @@ jobs:
 
           public class MainActivity extends Activity {
 
-              private static final int BG = Color.parseColor("#D0E2FF");
+              private static final int BG = Color.parseColor("#ECE6F0");
               private static final int ACCENT = Color.parseColor("#2F5FB3");
 
               private static class Item {
@@ -454,7 +454,11 @@ jobs:
                               sub = t[1];
                           }
                           Item it = getItem(pos);
-                          title.setText((it.dir ? "📁 " : "📄 ") + it.name);
+                          title.setText(it.name);
+                          title.setGravity(Gravity.CENTER_VERTICAL);
+                          title.setCompoundDrawablePadding(dp(12));
+                          title.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                                  it.dir ? R.drawable.ic_folder : R.drawable.ic_file, 0, 0, 0);
                           String date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
                                   .format(new Date(it.mtime * 1000L));
                           sub.setText(it.dir ? date : Formatter.formatFileSize(getContext(), it.size)
@@ -683,6 +687,38 @@ jobs:
               public static native long size(String path);
               public static native boolean exists(String path);
           }
+          FM_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_file.xml')"
+          cat > 'app/src/main/res/drawable/ic_file.xml' <<'FM_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="28dp"
+              android:height="28dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:strokeColor="#96A8E8"
+                  android:strokeWidth="2"
+                  android:strokeLineJoin="round"
+                  android:strokeLineCap="round"
+                  android:pathData="M7,3.5 L13,3.5 L19,9.5 L19,18.5 Q19,20.5 17,20.5 L7,20.5 Q5,20.5 5,18.5 L5,5.5 Q5,3.5 7,3.5 Z M13,3.5 L13,9.5 L19,9.5" />
+          </vector>
+          FM_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_folder.xml')"
+          cat > 'app/src/main/res/drawable/ic_folder.xml' <<'FM_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="28dp"
+              android:height="28dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:strokeColor="#96A8E8"
+                  android:strokeWidth="2"
+                  android:strokeLineJoin="round"
+                  android:strokeLineCap="round"
+                  android:pathData="M4,7.5 Q4,5 6.5,5 L9.5,5 L11.8,7.5 L17.5,7.5 Q20,7.5 20,10 L20,16.5 Q20,19 17.5,19 L6.5,19 Q4,19 4,16.5 Z" />
+          </vector>
           FM_EOF
           mkdir -p "$(dirname 'build.gradle.kts')"
           cat > 'build.gradle.kts' <<'FM_EOF'
