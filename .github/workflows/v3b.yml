@@ -77,12 +77,13 @@ jobs:
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
               <application
                   android:allowBackup="true"
                   android:label="Файлы"
                   android:requestLegacyExternalStorage="true"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
@@ -92,6 +93,17 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".TextEditorActivity"
+                      android:exported="false"
+                      android:windowSoftInputMode="adjustResize" />
+
+                  <provider
+                      android:name=".FmProvider"
+                      android:authorities="com.example.filemanager.provider"
+                      android:exported="false"
+                      android:grantUriPermissions="true" />
               </application>
           </manifest>
           FM_EOF
@@ -306,7 +318,105 @@ jobs:
               return statPath(toStr(env, p), st);
           }
 
+          JNIEXPORT jboolean JNICALL
+          Java_com_example_filemanager_NativeFs_touch(JNIEnv *env, jclass, jstring p) {
+              int fd = open(toStr(env, p).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+              if (fd < 0) return JNI_FALSE;
+              close(fd);
+              return JNI_TRUE;
+          }
+
           }  // extern "C"
+          FM_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/FmProvider.java')"
+          cat > 'app/src/main/java/com/example/filemanager/FmProvider.java' <<'FM_EOF'
+          package com.example.filemanager;
+
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.OpenableColumns;
+          import android.webkit.MimeTypeMap;
+
+          import java.io.File;
+          import java.io.FileNotFoundException;
+
+          /**
+           * Минимальный провайдер для передачи файлов другим приложениям
+           * (установщик APK, просмотрщики). Доступ даётся только через grant-флаги Intent.
+           */
+          public class FmProvider extends ContentProvider {
+              static final String AUTHORITY = "com.example.filemanager.provider";
+
+              public static Uri uriFor(File f) {
+                  return new Uri.Builder()
+                          .scheme("content")
+                          .authority(AUTHORITY)
+                          .encodedPath(Uri.encode(f.getAbsolutePath(), "/"))
+                          .build();
+              }
+
+              private File fileOf(Uri uri) {
+                  return new File(uri.getPath());
+              }
+
+              @Override
+              public boolean onCreate() {
+                  return true;
+              }
+
+              @Override
+              public Cursor query(Uri uri, String[] projection, String selection,
+                                  String[] selectionArgs, String sortOrder) {
+                  File f = fileOf(uri);
+                  if (projection == null) {
+                      projection = new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+                  }
+                  MatrixCursor c = new MatrixCursor(projection);
+                  Object[] row = new Object[projection.length];
+                  for (int i = 0; i < projection.length; i++) {
+                      if (OpenableColumns.DISPLAY_NAME.equals(projection[i])) row[i] = f.getName();
+                      else if (OpenableColumns.SIZE.equals(projection[i])) row[i] = f.length();
+                  }
+                  c.addRow(row);
+                  return c;
+              }
+
+              @Override
+              public String getType(Uri uri) {
+                  String name = fileOf(uri).getName();
+                  int dot = name.lastIndexOf('.');
+                  if (dot >= 0) {
+                      String m = MimeTypeMap.getSingleton()
+                              .getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase());
+                      if (m != null) return m;
+                  }
+                  return "application/octet-stream";
+              }
+
+              @Override
+              public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+                  return ParcelFileDescriptor.open(fileOf(uri), ParcelFileDescriptor.MODE_READ_ONLY);
+              }
+
+              @Override
+              public Uri insert(Uri uri, ContentValues values) {
+                  throw new UnsupportedOperationException();
+              }
+
+              @Override
+              public int delete(Uri uri, String selection, String[] selectionArgs) {
+                  return 0;
+              }
+
+              @Override
+              public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
+                  return 0;
+              }
+          }
           FM_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/MainActivity.java')"
           cat > 'app/src/main/java/com/example/filemanager/MainActivity.java' <<'FM_EOF'
@@ -317,10 +427,10 @@ jobs:
           import android.app.AlertDialog;
           import android.content.Intent;
           import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Environment;
-          import android.os.StrictMode;
           import android.provider.Settings;
           import android.text.format.Formatter;
           import android.util.TypedValue;
@@ -339,14 +449,22 @@ jobs:
           import android.os.Bundle;
 
           import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipOutputStream;
           import java.text.DateFormat;
           import java.util.ArrayList;
           import java.util.Date;
+          import java.util.Arrays;
+          import java.util.HashSet;
           import java.util.List;
+          import java.util.Set;
 
           public class MainActivity extends Activity {
 
-              private static final int BG = Color.parseColor("#ECE6F0");
+              private static final int BG = Color.parseColor("#303030");
               private static final int ACCENT = Color.parseColor("#2F5FB3");
 
               private static class Item {
@@ -369,8 +487,6 @@ jobs:
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  // позволяет открывать файлы в других приложениях через file://
-                  StrictMode.setVmPolicy(new StrictMode.VmPolicy.Builder().build());
 
                   root = Environment.getExternalStorageDirectory().getAbsolutePath();
                   current = root;
@@ -411,7 +527,7 @@ jobs:
 
                   pathView = new TextView(this);
                   pathView.setTextSize(16);
-                  pathView.setTextColor(Color.parseColor("#12274D"));
+                  pathView.setTextColor(Color.parseColor("#E8E8E8"));
                   pathView.setPadding(dp(16), dp(14), dp(16), dp(8));
                   rootLayout.addView(pathView);
 
@@ -419,7 +535,21 @@ jobs:
                   bar.setOrientation(LinearLayout.HORIZONTAL);
                   bar.setPadding(dp(8), 0, dp(8), dp(4));
                   bar.addView(makeButton("↑ Вверх", v -> goUp()));
-                  bar.addView(makeButton("+ Папка", v -> newFolder()));
+                  TextView plus = new TextView(this);
+                  plus.setText("+");
+                  plus.setTextSize(28);
+                  plus.setTextColor(Color.WHITE);
+                  plus.setGravity(Gravity.CENTER);
+                  plus.setIncludeFontPadding(false);
+                  GradientDrawable circle = new GradientDrawable();
+                  circle.setShape(GradientDrawable.OVAL);
+                  circle.setColor(ACCENT);
+                  plus.setBackground(circle);
+                  plus.setOnClickListener(v -> showCreateMenu());
+                  LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(48), dp(48));
+                  plp.setMargins(dp(6), dp(3), dp(6), dp(3));
+                  plus.setLayoutParams(plp);
+                  bar.addView(plus);
                   pasteBtn = makeButton("Вставить", v -> paste());
                   pasteBtn.setEnabled(false);
                   pasteBtn.setAlpha(0.5f);
@@ -439,11 +569,11 @@ jobs:
                               row.setPadding(dp(16), dp(10), dp(16), dp(10));
                               title = new TextView(getContext());
                               title.setTextSize(17);
-                              title.setTextColor(Color.parseColor("#12274D"));
+                              title.setTextColor(Color.parseColor("#E8E8E8"));
                               title.setSingleLine(true);
                               sub = new TextView(getContext());
                               sub.setTextSize(12);
-                              sub.setTextColor(Color.parseColor("#4A5F85"));
+                              sub.setTextColor(Color.parseColor("#A0A0A0"));
                               row.addView(title);
                               row.addView(sub);
                               row.setTag(new TextView[]{title, sub});
@@ -555,17 +685,71 @@ jobs:
                   return new File(current, it.name).getAbsolutePath();
               }
 
+              private static final long MAX_TEXT = 2L * 1024 * 1024;
+              private static final Set<String> TEXT_EXT = new HashSet<>(Arrays.asList(
+                      "txt", "lua", "json", "xml", "md", "log", "cfg", "conf", "ini", "properties",
+                      "c", "h", "cpp", "hpp", "cc", "java", "kt", "kts", "gradle", "py", "js", "ts",
+                      "html", "htm", "css", "sh", "bat", "yml", "yaml", "csv", "tsv", "toml", "sql",
+                      "rb", "php", "go", "rs", "smali", "gitignore", "lst", "srt", "cmake", "mk"));
+
+              private static String extOf(String name) {
+                  int dot = name.lastIndexOf('.');
+                  return dot < 0 ? "" : name.substring(dot + 1).toLowerCase();
+              }
+
+              private static boolean looksLikeText(File f) {
+                  if (f.length() > MAX_TEXT) return false;
+                  try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                      byte[] buf = new byte[4096];
+                      int n = in.read(buf);
+                      for (int i = 0; i < n; i++) {
+                          if (buf[i] == 0) return false;
+                      }
+                      return true;
+                  } catch (java.io.IOException e) {
+                      return false;
+                  }
+              }
+
               private void open(Item it) {
                   if (it.dir) {
                       current = full(it);
                       refresh();
                       return;
                   }
-                  String ext = MimeTypeMap.getFileExtensionFromUrl(Uri.encode(it.name));
-                  String mime = ext == null ? null
-                          : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase());
+                  File f = new File(full(it));
+                  String ext = extOf(it.name);
+                  if (ext.equals("apk")) {
+                      installApk(f);
+                      return;
+                  }
+                  if (TEXT_EXT.contains(ext)) {
+                      openText(f);
+                      return;
+                  }
+                  String mime = ext.isEmpty() ? null
+                          : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                  if (mime == null && looksLikeText(f)) {
+                      openText(f);
+                      return;
+                  }
+                  openExternal(f, mime);
+              }
+
+              private void openText(File f) {
+                  if (f.length() > MAX_TEXT) {
+                      toast("Файл слишком большой для редактора (больше 2 МБ)");
+                      return;
+                  }
+                  Intent i = new Intent(this, TextEditorActivity.class);
+                  i.putExtra("path", f.getAbsolutePath());
+                  startActivity(i);
+              }
+
+              private void openExternal(File f, String mime) {
                   Intent i = new Intent(Intent.ACTION_VIEW);
-                  i.setDataAndType(Uri.fromFile(new File(full(it))), mime == null ? "*/*" : mime);
+                  i.setDataAndType(FmProvider.uriFor(f), mime == null ? "*/*" : mime);
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                   try {
                       startActivity(i);
                   } catch (Exception e) {
@@ -573,10 +757,44 @@ jobs:
                   }
               }
 
+              private void installApk(File f) {
+                  if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                      new AlertDialog.Builder(this)
+                              .setTitle("Разреши установку")
+                              .setMessage("Чтобы ставить APK, включи для этого приложения "
+                                      + "«Установка неизвестных приложений».")
+                              .setPositiveButton("Открыть настройки", (d, w) -> startActivity(new Intent(
+                                      Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                      Uri.parse("package:" + getPackageName()))))
+                              .setNegativeButton("Отмена", null)
+                              .show();
+                      return;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("Установить?")
+                          .setMessage(f.getName())
+                          .setPositiveButton("Установить", (d, w) -> {
+                              Intent i = new Intent(Intent.ACTION_VIEW);
+                              i.setDataAndType(FmProvider.uriFor(f),
+                                      "application/vnd.android.package-archive");
+                              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              try {
+                                  startActivity(i);
+                              } catch (Exception e) {
+                                  toast("Не удалось запустить установщик");
+                              }
+                          })
+                          .setNegativeButton("Отмена", null)
+                          .show();
+              }
+
               // ---------- Операции ----------
 
               private void showMenu(Item it) {
-                  String[] actions = {"Копировать", "Вырезать", "Переименовать", "Размер", "Удалить"};
+                  List<String> list = new ArrayList<>(Arrays.asList(
+                          "Копировать", "Вырезать", "Переименовать", "Размер", "Удалить"));
+                  if (!it.dir) list.add("Открыть как текст");
+                  String[] actions = list.toArray(new String[0]);
                   new AlertDialog.Builder(this)
                           .setTitle(it.name)
                           .setItems(actions, (d, which) -> {
@@ -586,6 +804,7 @@ jobs:
                                   case 2: rename(it); break;
                                   case 3: toast(Formatter.formatFileSize(this, NativeFs.size(full(it)))); break;
                                   case 4: confirmDelete(it); break;
+                                  case 5: openText(new File(full(it))); break;
                               }
                           })
                           .show();
@@ -653,12 +872,112 @@ jobs:
                   });
               }
 
+              private void showCreateMenu() {
+                  String[] actions = {"Создать папку", "Создать файл", "Создать zip"};
+                  new AlertDialog.Builder(this)
+                          .setTitle("Создать")
+                          .setItems(actions, (d, which) -> {
+                              if (which == 0) newFolder();
+                              else if (which == 1) newFile();
+                              else newZip();
+                          })
+                          .show();
+              }
+
               private void newFolder() {
                   askName("Новая папка", "", s -> {
                       toast(NativeFs.mkdir(new File(current, s).getAbsolutePath())
                               ? "Создана" : "Не удалось");
                       refresh();
                   });
+              }
+
+              private void newFile() {
+                  askName("Новый файл", "", s -> {
+                      String path = new File(current, s).getAbsolutePath();
+                      if (NativeFs.exists(path)) {
+                          toast("Уже существует");
+                          return;
+                      }
+                      toast(NativeFs.touch(path) ? "Создан" : "Не удалось");
+                      refresh();
+                  });
+              }
+
+              private void newZip() {
+                  if (items.isEmpty()) {
+                      toast("Папка пуста");
+                      return;
+                  }
+                  final List<Item> snapshot = new ArrayList<>(items);
+                  String[] names = new String[snapshot.size()];
+                  for (int i = 0; i < names.length; i++) {
+                      names[i] = (snapshot.get(i).dir ? "[папка] " : "") + snapshot.get(i).name;
+                  }
+                  final boolean[] checked = new boolean[names.length];
+                  new AlertDialog.Builder(this)
+                          .setTitle("Что добавить в zip")
+                          .setMultiChoiceItems(names, checked, (d, i, c) -> checked[i] = c)
+                          .setPositiveButton("Далее", (d, w) -> {
+                              final List<File> chosen = new ArrayList<>();
+                              for (int i = 0; i < checked.length; i++) {
+                                  if (checked[i]) chosen.add(new File(current, snapshot.get(i).name));
+                              }
+                              if (chosen.isEmpty()) {
+                                  toast("Ничего не выбрано");
+                                  return;
+                              }
+                              askName("Имя архива", "archive", name -> {
+                                  String fn = name.toLowerCase().endsWith(".zip") ? name : name + ".zip";
+                                  final File out = new File(current, fn);
+                                  if (out.exists()) {
+                                      toast("Уже существует");
+                                      return;
+                                  }
+                                  toast("Создаю архив…");
+                                  new Thread(() -> {
+                                      boolean ok = true;
+                                      try {
+                                          zipTo(out, chosen);
+                                      } catch (Exception e) {
+                                          ok = false;
+                                          out.delete();
+                                      }
+                                      final boolean res = ok;
+                                      runOnUiThread(() -> {
+                                          toast(res ? "Архив создан" : "Не удалось создать архив");
+                                          refresh();
+                                      });
+                                  }).start();
+                              });
+                          })
+                          .setNegativeButton("Отмена", null)
+                          .show();
+              }
+
+              private void zipTo(File out, List<File> sources) throws IOException {
+                  try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(out))) {
+                      for (File f : sources) addToZip(z, f, f.getName());
+                  }
+              }
+
+              private void addToZip(ZipOutputStream z, File f, String entry) throws IOException {
+                  if (f.isDirectory()) {
+                      z.putNextEntry(new ZipEntry(entry + "/"));
+                      z.closeEntry();
+                      File[] kids = f.listFiles();
+                      if (kids != null) {
+                          for (File k : kids) addToZip(z, k, entry + "/" + k.getName());
+                      }
+                  } else {
+                      z.putNextEntry(new ZipEntry(entry));
+                      try (FileInputStream in = new FileInputStream(f)) {
+                          byte[] buf = new byte[65536];
+                          int n;
+                          while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
+                      }
+                      z.closeEntry();
+                  }
               }
 
               private void toast(String s) {
@@ -686,6 +1005,177 @@ jobs:
               public static native boolean mkdir(String path);
               public static native long size(String path);
               public static native boolean exists(String path);
+              public static native boolean touch(String path);
+          }
+          FM_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/TextEditorActivity.java')"
+          cat > 'app/src/main/java/com/example/filemanager/TextEditorActivity.java' <<'FM_EOF'
+          package com.example.filemanager;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.text.Editable;
+          import android.text.InputType;
+          import android.text.TextWatcher;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+
+          /** Простой текстовый редактор: lua, txt, json, код и любые другие текстовые файлы. */
+          public class TextEditorActivity extends Activity {
+
+              private static final int BG = Color.parseColor("#303030");
+              private static final int ACCENT = Color.parseColor("#2F5FB3");
+
+              private File file;
+              private EditText edit;
+              private TextView title;
+              private boolean dirty = false;
+              private boolean loading = true;
+
+              private int dp(int v) {
+                  return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                          getResources().getDisplayMetrics());
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  String path = getIntent().getStringExtra("path");
+                  if (path == null) {
+                      finish();
+                      return;
+                  }
+                  file = new File(path);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(BG);
+                  root.setFitsSystemWindows(true);
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setPadding(dp(16), dp(8), dp(8), dp(8));
+
+                  title = new TextView(this);
+                  title.setTextSize(16);
+                  title.setTextColor(Color.parseColor("#E8E8E8"));
+                  title.setSingleLine(true);
+                  title.setText(file.getName());
+                  bar.addView(title, new LinearLayout.LayoutParams(0,
+                          ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  Button save = new Button(this);
+                  save.setText("Сохранить");
+                  save.setAllCaps(false);
+                  save.setTextColor(Color.WHITE);
+                  save.setBackgroundColor(ACCENT);
+                  save.setOnClickListener(v -> save());
+                  bar.addView(save);
+                  root.addView(bar);
+
+                  edit = new EditText(this);
+                  edit.setTypeface(Typeface.MONOSPACE);
+                  edit.setTextSize(14);
+                  edit.setTextColor(Color.parseColor("#E8E8E8"));
+                  edit.setBackgroundColor(Color.parseColor("#262626"));
+                  edit.setGravity(Gravity.TOP | Gravity.START);
+                  edit.setPadding(dp(12), dp(10), dp(12), dp(10));
+                  edit.setInputType(InputType.TYPE_CLASS_TEXT
+                          | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                          | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                          | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                  lp.setMargins(dp(8), 0, dp(8), dp(8));
+                  root.addView(edit, lp);
+
+                  setContentView(root);
+                  getWindow().setSoftInputMode(
+                          android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+
+                  try {
+                      edit.setText(readAll(file));
+                  } catch (IOException e) {
+                      Toast.makeText(this, "Не удалось прочитать файл", Toast.LENGTH_LONG).show();
+                      finish();
+                      return;
+                  }
+                  loading = false;
+                  edit.addTextChangedListener(new TextWatcher() {
+                      @Override
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+                      }
+
+                      @Override
+                      public void onTextChanged(CharSequence s, int a, int b, int c) {
+                      }
+
+                      @Override
+                      public void afterTextChanged(Editable s) {
+                          if (!loading) setDirty(true);
+                      }
+                  });
+              }
+
+              private static String readAll(File f) throws IOException {
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[65536];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                  }
+              }
+
+              private void setDirty(boolean d) {
+                  dirty = d;
+                  title.setText((d ? "• " : "") + file.getName());
+              }
+
+              private boolean save() {
+                  try (FileOutputStream out = new FileOutputStream(file)) {
+                      out.write(edit.getText().toString().getBytes(StandardCharsets.UTF_8));
+                  } catch (IOException e) {
+                      Toast.makeText(this, "Не удалось сохранить", Toast.LENGTH_LONG).show();
+                      return false;
+                  }
+                  setDirty(false);
+                  Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show();
+                  return true;
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (!dirty) {
+                      super.onBackPressed();
+                      return;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("Сохранить изменения?")
+                          .setPositiveButton("Сохранить", (d, w) -> {
+                              if (save()) finish();
+                          })
+                          .setNegativeButton("Не сохранять", (d, w) -> finish())
+                          .setNeutralButton("Отмена", null)
+                          .show();
+              }
           }
           FM_EOF
           mkdir -p "$(dirname 'app/src/main/res/drawable/ic_file.xml')"
