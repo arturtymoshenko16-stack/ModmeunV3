@@ -659,7 +659,7 @@ jobs:
                           .setCloneAllBranches(true)
                           .call()) {
                       // Repository is cloned and closed by try-with-resources.
-                  } catch (GitAPIException | IOException e) {
+                  } catch (GitAPIException e) {
                       deleteTree(destination);
                       throw e;
                   }
