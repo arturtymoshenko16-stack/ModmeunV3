@@ -12,2197 +12,302 @@ jobs:
         run: |
           set -e
           mkdir -p proj
-          cd proj
-          mkdir -p "$(dirname '.gitignore')"
-          cat > '.gitignore' <<'FM_EOF'
-          .gradle/
-          build/
-          local.properties
-          .idea/
-          *.iml
-          .cxx/
-          FM_EOF
-          mkdir -p "$(dirname 'app/build.gradle.kts')"
-          cat > 'app/build.gradle.kts' <<'FM_EOF'
-          plugins {
-              id("com.android.application")
-          }
-
-          android {
-              namespace = "com.example.filemanager"
-              compileSdk = 34
-
-              defaultConfig {
-                  applicationId = "com.example.filemanager"
-                  minSdk = 26
-                  targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
-
-                  ndk {
-                      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-                  }
-                  externalNativeBuild {
-                      cmake {
-                          cppFlags += "-std=c++17"
-                      }
-                  }
-              }
-
-              externalNativeBuild {
-                  cmake {
-                      path = file("src/main/cpp/CMakeLists.txt")
-                  }
-              }
-
-              buildTypes {
-                  release {
-                      isMinifyEnabled = false
-                      // Подпись debug-ключом, чтобы release APK тоже можно было установить
-                      signingConfig = signingConfigs.getByName("debug")
-                  }
-              }
-
-              packaging {
-                  resources {
-                      excludes += setOf(
-                          "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES",
-                          "META-INF/INDEX.LIST", "META-INF/versions/**", "META-INF/*.kotlin_module"
-                      )
-                  }
-              }
-
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-          }
-
-          dependencies {
-              implementation("org.apache.commons:commons-compress:1.26.2")
-              implementation("org.tukaani:xz:1.9")
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
-          cat > 'app/src/main/AndroidManifest.xml' <<'FM_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-
-              <application
-                  android:allowBackup="true"
-                  android:label="Файлы"
-                  android:requestLegacyExternalStorage="true"
-                  android:theme="@android:style/Theme.Material.NoActionBar">
-
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-
-                  <activity
-                      android:name=".TextEditorActivity"
-                      android:exported="false"
-                      android:windowSoftInputMode="adjustResize" />
-
-                  <provider
-                      android:name=".FmProvider"
-                      android:authorities="com.example.filemanager.provider"
-                      android:exported="false"
-                      android:grantUriPermissions="true" />
-              </application>
-          </manifest>
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/cpp/CMakeLists.txt')"
-          cat > 'app/src/main/cpp/CMakeLists.txt' <<'FM_EOF'
-          cmake_minimum_required(VERSION 3.18.1)
-          project("fmcore")
-
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          add_library(fmcore SHARED native-lib.cpp)
-          find_library(log-lib log)
-          target_link_libraries(fmcore ${log-lib})
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/cpp/native-lib.cpp')"
-          cat > 'app/src/main/cpp/native-lib.cpp' <<'FM_EOF'
-          // Ядро файлового менеджера на C++ (POSIX). Вызывается из Java через JNI.
-          #include <jni.h>
-          #include <dirent.h>
-          #include <sys/stat.h>
-          #include <unistd.h>
-          #include <fcntl.h>
-          #include <cerrno>
-          #include <cstdio>
-          #include <algorithm>
-          #include <string>
-          #include <vector>
-
-          namespace {
-
-          struct Entry {
-              std::string name;
-              bool isDir;
-              long long size;
-              long long mtime;
-          };
-
-          std::string joinPath(const std::string &a, const std::string &b) {
-              if (a.empty() || a.back() == '/') return a + b;
-              return a + "/" + b;
-          }
-
-          bool statPath(const std::string &p, struct stat &st) { return stat(p.c_str(), &st) == 0; }
-
-          bool removeRecursive(const std::string &path) {
-              struct stat st;
-              if (lstat(path.c_str(), &st) != 0) return false;
-              if (S_ISDIR(st.st_mode)) {
-                  DIR *d = opendir(path.c_str());
-                  if (!d) return false;
-                  bool ok = true;
-                  while (dirent *e = readdir(d)) {
-                      std::string n = e->d_name;
-                      if (n == "." || n == "..") continue;
-                      if (!removeRecursive(joinPath(path, n))) ok = false;
-                  }
-                  closedir(d);
-                  return rmdir(path.c_str()) == 0 && ok;
-              }
-              return unlink(path.c_str()) == 0;
-          }
-
-          bool copyFile(const std::string &src, const std::string &dst) {
-              int in = open(src.c_str(), O_RDONLY);
-              if (in < 0) return false;
-              int out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-              if (out < 0) { close(in); return false; }
-              std::vector<char> buf(1 << 16);
-              bool ok = true;
-              ssize_t n;
-              while ((n = read(in, buf.data(), buf.size())) > 0) {
-                  char *p = buf.data();
-                  while (n > 0) {
-                      ssize_t w = write(out, p, n);
-                      if (w < 0) { ok = false; break; }
-                      p += w;
-                      n -= w;
-                  }
-                  if (!ok) break;
-              }
-              if (n < 0) ok = false;
-              close(in);
-              close(out);
-              return ok;
-          }
-
-          bool copyRecursive(const std::string &src, const std::string &dst) {
-              struct stat st;
-              if (!statPath(src, st)) return false;
-              if (S_ISDIR(st.st_mode)) {
-                  // защита от копирования папки саму в себя
-                  if (dst.compare(0, src.size(), src) == 0 &&
-                      (dst.size() == src.size() || dst[src.size()] == '/'))
-                      return false;
-                  if (mkdir(dst.c_str(), 0755) != 0 && errno != EEXIST) return false;
-                  DIR *d = opendir(src.c_str());
-                  if (!d) return false;
-                  bool ok = true;
-                  while (dirent *e = readdir(d)) {
-                      std::string n = e->d_name;
-                      if (n == "." || n == "..") continue;
-                      if (!copyRecursive(joinPath(src, n), joinPath(dst, n))) ok = false;
-                  }
-                  closedir(d);
-                  return ok;
-              }
-              return copyFile(src, dst);
-          }
-
-          long long dirSizeRec(const std::string &path) {
-              struct stat st;
-              if (lstat(path.c_str(), &st) != 0) return 0;
-              if (!S_ISDIR(st.st_mode)) return st.st_size;
-              long long total = 0;
-              DIR *d = opendir(path.c_str());
-              if (!d) return 0;
-              while (dirent *e = readdir(d)) {
-                  std::string n = e->d_name;
-                  if (n == "." || n == "..") continue;
-                  total += dirSizeRec(joinPath(path, n));
-              }
-              closedir(d);
-              return total;
-          }
-
-          std::string toStr(JNIEnv *env, jstring s) {
-              const char *c = env->GetStringUTFChars(s, nullptr);
-              std::string r = c ? c : "";
-              if (c) env->ReleaseStringUTFChars(s, c);
-              return r;
-          }
-
-          }  // namespace
-
-          extern "C" {
-
-          // Возвращает строки вида "имя\tдиректория(0/1)\tразмер\tдата(сек)"; null при ошибке.
-          JNIEXPORT jobjectArray JNICALL
-          Java_com_example_filemanager_NativeFs_list(JNIEnv *env, jclass, jstring jpath) {
-              std::string path = toStr(env, jpath);
-              DIR *d = opendir(path.c_str());
-              if (!d) return nullptr;
-              std::vector<Entry> items;
-              while (dirent *e = readdir(d)) {
-                  std::string n = e->d_name;
-                  if (n == "." || n == "..") continue;
-                  struct stat st;
-                  Entry it{n, false, 0, 0};
-                  if (statPath(joinPath(path, n), st)) {
-                      it.isDir = S_ISDIR(st.st_mode);
-                      it.size = st.st_size;
-                      it.mtime = st.st_mtime;
-                  }
-                  items.push_back(it);
-              }
-              closedir(d);
-
-              std::sort(items.begin(), items.end(), [](const Entry &a, const Entry &b) {
-                  if (a.isDir != b.isDir) return a.isDir > b.isDir;
-                  std::string x = a.name, y = b.name;
-                  std::transform(x.begin(), x.end(), x.begin(), ::tolower);
-                  std::transform(y.begin(), y.end(), y.begin(), ::tolower);
-                  return x < y;
-              });
-
-              jclass strCls = env->FindClass("java/lang/String");
-              jobjectArray arr = env->NewObjectArray((jsize) items.size(), strCls, nullptr);
-              for (size_t i = 0; i < items.size(); i++) {
-                  char line[4096];
-                  snprintf(line, sizeof(line), "%s\t%d\t%lld\t%lld", items[i].name.c_str(),
-                           items[i].isDir ? 1 : 0, items[i].size, items[i].mtime);
-                  jstring js = env->NewStringUTF(line);
-                  env->SetObjectArrayElement(arr, (jsize) i, js);
-                  env->DeleteLocalRef(js);
-              }
-              return arr;
-          }
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_example_filemanager_NativeFs_remove(JNIEnv *env, jclass, jstring p) {
-              return removeRecursive(toStr(env, p));
-          }
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_example_filemanager_NativeFs_copy(JNIEnv *env, jclass, jstring s, jstring d) {
-              return copyRecursive(toStr(env, s), toStr(env, d));
-          }
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_example_filemanager_NativeFs_move(JNIEnv *env, jclass, jstring s, jstring d) {
-              std::string src = toStr(env, s), dst = toStr(env, d);
-              if (rename(src.c_str(), dst.c_str()) == 0) return JNI_TRUE;
-              // между разными разделами rename не работает: копируем и удаляем
-              if (errno == EXDEV && copyRecursive(src, dst)) return removeRecursive(src);
-              return JNI_FALSE;
-          }
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_example_filemanager_NativeFs_mkdir(JNIEnv *env, jclass, jstring p) {
-              return mkdir(toStr(env, p).c_str(), 0755) == 0;
-          }
-
-          JNIEXPORT jlong JNICALL
-          Java_com_example_filemanager_NativeFs_size(JNIEnv *env, jclass, jstring p) {
-              return dirSizeRec(toStr(env, p));
-          }
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_example_filemanager_NativeFs_exists(JNIEnv *env, jclass, jstring p) {
-              struct stat st;
-              return statPath(toStr(env, p), st);
-          }
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_example_filemanager_NativeFs_touch(JNIEnv *env, jclass, jstring p) {
-              int fd = open(toStr(env, p).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-              if (fd < 0) return JNI_FALSE;
-              close(fd);
-              return JNI_TRUE;
-          }
-
-          }  // extern "C"
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/ArchiveUtil.java')"
-          cat > 'app/src/main/java/com/example/filemanager/ArchiveUtil.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
-          import org.apache.commons.compress.archivers.sevenz.SevenZFile;
-          import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
-          import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
-          import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
-          import org.apache.commons.compress.compressors.xz.XZCompressorInputStream;
-
-          import java.io.BufferedInputStream;
-          import java.io.ByteArrayInputStream;
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.io.InputStream;
-          import java.io.OutputStream;
-          import java.util.ArrayList;
-          import java.util.Enumeration;
-          import java.util.List;
-          import java.util.zip.GZIPInputStream;
-          import java.util.zip.ZipEntry;
-          import java.util.zip.ZipFile;
-
-          /** Чтение и распаковка архивов: zip, 7z, tar, tar.gz, tar.xz, tar.bz2, gz, xz, bz2. */
-          public final class ArchiveUtil {
-
-              private static final String[] TAR_SUFFIXES = {
-                      ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar"};
-              private static final String[] OTHER_SUFFIXES = {
-                      ".zip", ".jar", ".7z", ".gz", ".xz", ".bz2"};
-
-              private ArchiveUtil() {}
-
-              public static boolean isArchive(String name) {
-                  String n = name.toLowerCase();
-                  for (String s : TAR_SUFFIXES) if (n.endsWith(s)) return true;
-                  for (String s : OTHER_SUFFIXES) if (n.endsWith(s)) return true;
-                  return false;
-              }
-
-              /** Имя без расширения архива: "data.tar.gz" -> "data", "a.txt.gz" -> "a.txt". */
-              public static String baseName(String name) {
-                  String n = name.toLowerCase();
-                  for (String s : TAR_SUFFIXES) {
-                      if (n.endsWith(s) && name.length() > s.length()) {
-                          return name.substring(0, name.length() - s.length());
-                      }
-                  }
-                  for (String s : OTHER_SUFFIXES) {
-                      if (n.endsWith(s) && name.length() > s.length()) {
-                          return name.substring(0, name.length() - s.length());
-                      }
-                  }
-                  return name + "_out";
-              }
-
-              private static boolean isTar(String n) {
-                  for (String s : TAR_SUFFIXES) if (n.endsWith(s)) return true;
-                  return false;
-              }
-
-              /** Список имён файлов внутри архива. */
-              public static List<String> list(File f) throws IOException {
-                  List<String> names = new ArrayList<>();
-                  process(f, null, names);
-                  return names;
-              }
-
-              /** Распаковать архив в папку dest. */
-              public static void extract(File f, File dest) throws IOException {
-                  if (!dest.exists() && !dest.mkdirs()) throw new IOException("Не удалось создать папку");
-                  process(f, dest, null);
-              }
-
-              /** Распаковать zip, отбросив верхнюю папку (так устроены архивы GitHub/GitLab). */
-              public static void extractZipStripTop(File f, File dest) throws IOException {
-                  if (!dest.exists() && !dest.mkdirs()) throw new IOException("Не удалось создать папку");
-                  try (ZipFile zf = new ZipFile(f)) {
-                      Enumeration<? extends ZipEntry> en = zf.entries();
-                      while (en.hasMoreElements()) {
-                          ZipEntry e = en.nextElement();
-                          String name = e.getName();
-                          int i = name.indexOf('/');
-                          if (i < 0) continue;
-                          String rel = name.substring(i + 1);
-                          if (rel.isEmpty()) continue;
-                          if (e.isDirectory()) {
-                              writeEntry(dest, rel, true, null);
-                          } else {
-                              try (InputStream in = zf.getInputStream(e)) {
-                                  writeEntry(dest, rel, false, in);
-                              }
-                          }
-                      }
-                  }
-              }
-
-              private static void process(File f, File dest, List<String> names) throws IOException {
-                  String n = f.getName().toLowerCase();
-                  if (n.endsWith(".zip") || n.endsWith(".jar")) {
-                      doZip(f, dest, names);
-                  } else if (n.endsWith(".7z")) {
-                      do7z(f, dest, names);
-                  } else if (isTar(n)) {
-                      doTar(f, n, dest, names);
-                  } else {
-                      doSingle(f, n, dest, names);
-                  }
-              }
-
-              private static void doZip(File f, File dest, List<String> names) throws IOException {
-                  try (ZipFile zf = new ZipFile(f)) {
-                      Enumeration<? extends ZipEntry> en = zf.entries();
-                      while (en.hasMoreElements()) {
-                          ZipEntry e = en.nextElement();
-                          if (names != null) {
-                              names.add(e.getName());
-                          } else if (e.isDirectory()) {
-                              writeEntry(dest, e.getName(), true, null);
-                          } else {
-                              try (InputStream in = zf.getInputStream(e)) {
-                                  writeEntry(dest, e.getName(), false, in);
-                              }
-                          }
-                      }
-                  }
-              }
-
-              @SuppressWarnings("deprecation")
-              private static void do7z(File f, File dest, List<String> names) throws IOException {
-                  try (SevenZFile sz = new SevenZFile(f)) {
-                      SevenZArchiveEntry e;
-                      while ((e = sz.getNextEntry()) != null) {
-                          if (names != null) {
-                              names.add(e.getName());
-                          } else if (e.isDirectory()) {
-                              writeEntry(dest, e.getName(), true, null);
-                          } else if (!e.hasStream()) {
-                              writeEntry(dest, e.getName(), false, new ByteArrayInputStream(new byte[0]));
-                          } else {
-                              try (InputStream in = sz.getInputStream(e)) {
-                                  writeEntry(dest, e.getName(), false, in);
-                              }
-                          }
-                      }
-                  }
-              }
-
-              private static InputStream openDecompressed(File f, String n) throws IOException {
-                  InputStream raw = new BufferedInputStream(new FileInputStream(f), 65536);
-                  try {
-                      if (n.endsWith(".gz") || n.endsWith(".tgz")) return new GZIPInputStream(raw, 65536);
-                      if (n.endsWith(".xz") || n.endsWith(".txz")) return new XZCompressorInputStream(raw);
-                      if (n.endsWith(".bz2") || n.endsWith(".tbz2")) return new BZip2CompressorInputStream(raw);
-                  } catch (IOException | RuntimeException e) {
-                      raw.close();
-                      throw e;
-                  }
-                  return raw; // обычный .tar
-              }
-
-              @SuppressWarnings("deprecation")
-              private static void doTar(File f, String n, File dest, List<String> names)
-                      throws IOException {
-                  try (InputStream base = openDecompressed(f, n);
-                       TarArchiveInputStream tin = new TarArchiveInputStream(base)) {
-                      TarArchiveEntry e;
-                      while ((e = tin.getNextTarEntry()) != null) {
-                          if (names != null) {
-                              names.add(e.getName());
-                          } else if (e.isDirectory()) {
-                              writeEntry(dest, e.getName(), true, null);
-                          } else if (e.isFile()) {
-                              writeEntry(dest, e.getName(), false, tin);
-                          }
-                      }
-                  }
-              }
-
-              /** Одиночный сжатый файл: .gz, .xz, .bz2 */
-              private static void doSingle(File f, String n, File dest, List<String> names)
-                      throws IOException {
-                  String out = baseName(f.getName());
-                  if (names != null) {
-                      names.add(out);
-                      return;
-                  }
-                  try (InputStream in = openDecompressed(f, n)) {
-                      writeEntry(dest, out, false, in);
-                  }
-              }
-
-              /** Записывает запись архива, защищаясь от выхода за пределы папки ("../"). */
-              private static void writeEntry(File dest, String name, boolean dir, InputStream in)
-                      throws IOException {
-                  File out = new File(dest, name);
-                  String root = dest.getCanonicalPath() + File.separator;
-                  String path = out.getCanonicalPath();
-                  if (!(path + File.separator).startsWith(root)) return; // небезопасный путь
-                  if (dir) {
-                      out.mkdirs();
-                      return;
-                  }
-                  File parent = out.getParentFile();
-                  if (parent != null) parent.mkdirs();
-                  try (OutputStream os = new FileOutputStream(out)) {
-                      byte[] buf = new byte[65536];
-                      int r;
-                      while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
-                  }
-              }
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/FmProvider.java')"
-          cat > 'app/src/main/java/com/example/filemanager/FmProvider.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          import android.content.ContentProvider;
-          import android.content.ContentValues;
-          import android.database.Cursor;
-          import android.database.MatrixCursor;
-          import android.net.Uri;
-          import android.os.ParcelFileDescriptor;
-          import android.provider.OpenableColumns;
-          import android.webkit.MimeTypeMap;
-
-          import java.io.File;
-          import java.io.FileNotFoundException;
-
-          /**
-           * Минимальный провайдер для передачи файлов другим приложениям
-           * (установщик APK, просмотрщики). Доступ даётся только через grant-флаги Intent.
-           */
-          public class FmProvider extends ContentProvider {
-              static final String AUTHORITY = "com.example.filemanager.provider";
-
-              public static Uri uriFor(File f) {
-                  return new Uri.Builder()
-                          .scheme("content")
-                          .authority(AUTHORITY)
-                          .encodedPath(Uri.encode(f.getAbsolutePath(), "/"))
-                          .build();
-              }
-
-              private File fileOf(Uri uri) {
-                  return new File(uri.getPath());
-              }
-
-              @Override
-              public boolean onCreate() {
-                  return true;
-              }
-
-              @Override
-              public Cursor query(Uri uri, String[] projection, String selection,
-                                  String[] selectionArgs, String sortOrder) {
-                  File f = fileOf(uri);
-                  if (projection == null) {
-                      projection = new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
-                  }
-                  MatrixCursor c = new MatrixCursor(projection);
-                  Object[] row = new Object[projection.length];
-                  for (int i = 0; i < projection.length; i++) {
-                      if (OpenableColumns.DISPLAY_NAME.equals(projection[i])) row[i] = f.getName();
-                      else if (OpenableColumns.SIZE.equals(projection[i])) row[i] = f.length();
-                  }
-                  c.addRow(row);
-                  return c;
-              }
-
-              @Override
-              public String getType(Uri uri) {
-                  String name = fileOf(uri).getName();
-                  int dot = name.lastIndexOf('.');
-                  if (dot >= 0) {
-                      String m = MimeTypeMap.getSingleton()
-                              .getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase());
-                      if (m != null) return m;
-                  }
-                  return "application/octet-stream";
-              }
-
-              @Override
-              public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-                  return ParcelFileDescriptor.open(fileOf(uri), ParcelFileDescriptor.MODE_READ_ONLY);
-              }
-
-              @Override
-              public Uri insert(Uri uri, ContentValues values) {
-                  throw new UnsupportedOperationException();
-              }
-
-              @Override
-              public int delete(Uri uri, String selection, String[] selectionArgs) {
-                  return 0;
-              }
-
-              @Override
-              public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
-                  return 0;
-              }
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/GitRepo.java')"
-          cat > 'app/src/main/java/com/example/filemanager/GitRepo.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.io.InputStream;
-          import java.net.HttpURLConnection;
-          import java.net.MalformedURLException;
-          import java.net.URL;
-          import java.util.ArrayList;
-          import java.util.List;
-
-          /**
-           * Ссылка на git-репозиторий и скачивание его содержимого как zip-архива
-           * (GitHub, GitLab, Codeberg/Gitea и похожие). История коммитов не скачивается.
-           */
-          public final class GitRepo {
-
-              public interface Progress {
-                  void onBytes(long total);
-
-                  boolean cancelled();
-              }
-
-              public final String host;
-              public final String owner;   // для GitLab — путь группы (может быть пустым)
-              public final String repo;
-              public final String branch;  // null = ветка по умолчанию
-              private final boolean gitlab;
-              private final boolean github;
-
-              private GitRepo(String host, String owner, String repo, String branch,
-                              boolean gitlab, boolean github) {
-                  this.host = host;
-                  this.owner = owner;
-                  this.repo = repo;
-                  this.branch = branch;
-                  this.gitlab = gitlab;
-                  this.github = github;
-              }
-
-              public String title() {
-                  return owner.isEmpty() ? repo : owner + "/" + repo;
-              }
-
-              private static String join(List<String> parts) {
-                  StringBuilder sb = new StringBuilder();
-                  for (String p : parts) {
-                      if (sb.length() > 0) sb.append('/');
-                      sb.append(p);
-                  }
-                  return sb.toString();
-              }
-
-              /** Разбирает ссылку; null, если это не похоже на репозиторий. */
-              public static GitRepo parse(String raw) {
-                  if (raw == null) return null;
-                  String s = raw.trim();
-                  if (s.isEmpty() || s.contains(" ")) return null;
-
-                  if (s.startsWith("git@")) {
-                      int c = s.indexOf(':');
-                      if (c < 0) return null;
-                      s = "https://" + s.substring(4, c) + "/" + s.substring(c + 1);
-                  } else if (s.startsWith("ssh://git@")) {
-                      s = "https://" + s.substring("ssh://git@".length());
-                  } else if (!s.contains("://")) {
-                      s = "https://" + s;
-                  }
-
-                  URL u;
-                  try {
-                      u = new URL(s);
-                  } catch (MalformedURLException e) {
-                      return null;
-                  }
-                  String host = u.getHost();
-                  if (host == null || host.isEmpty() || !host.contains(".")) return null;
-                  host = host.toLowerCase();
-
-                  List<String> seg = new ArrayList<>();
-                  for (String x : u.getPath().split("/")) {
-                      if (!x.isEmpty()) seg.add(x);
-                  }
-                  if (seg.size() < 2) return null;
-
-                  boolean gl = host.contains("gitlab");
-                  boolean gh = host.equals("github.com") || host.equals("www.github.com");
-
-                  int end = seg.size();
-                  String branch = null;
-                  for (int i = 2; i < seg.size(); i++) {
-                      String x = seg.get(i);
-                      if (x.equals("tree") || x.equals("-")) {
-                          end = i;
-                          int b = i;
-                          if (x.equals("-") && i + 1 < seg.size() && seg.get(i + 1).equals("tree")) b = i + 1;
-                          if (seg.get(b).equals("tree") && b + 1 < seg.size()) {
-                              branch = join(seg.subList(b + 1, seg.size()));
-                          }
-                          break;
-                      }
-                  }
-
-                  String owner;
-                  String repo;
-                  if (gl) {
-                      List<String> proj = seg.subList(0, end);
-                      repo = proj.get(proj.size() - 1);
-                      owner = join(proj.subList(0, proj.size() - 1));
-                  } else {
-                      owner = seg.get(0);
-                      repo = seg.get(1);
-                  }
-                  if (repo.endsWith(".git")) repo = repo.substring(0, repo.length() - 4);
-                  if (repo.isEmpty()) return null;
-                  return new GitRepo(gh ? "github.com" : host, owner, repo, branch, gl, gh);
-              }
-
-              String archiveUrl(boolean withToken) {
-                  String ref = branch != null ? branch : "HEAD";
-                  if (gitlab) {
-                      String path = owner.isEmpty() ? repo : owner + "/" + repo;
-                      return "https://" + host + "/" + path + "/-/archive/" + ref + "/"
-                              + repo + "-" + ref.replace('/', '-') + ".zip";
-                  }
-                  if (github && withToken) {
-                      return "https://api.github.com/repos/" + owner + "/" + repo + "/zipball"
-                              + (branch != null ? "/" + branch : "");
-                  }
-                  String refPath = (github && branch != null) ? "refs/heads/" + branch : ref;
-                  return "https://" + host + "/" + owner + "/" + repo + "/archive/" + refPath + ".zip";
-              }
-
-              private void addAuth(HttpURLConnection c, String token) {
-                  if (gitlab) {
-                      c.setRequestProperty("PRIVATE-TOKEN", token);
-                  } else if (github) {
-                      c.setRequestProperty("Authorization", "Bearer " + token);
-                  } else {
-                      c.setRequestProperty("Authorization", "token " + token);
-                  }
-              }
-
-              /** Скачивает zip репозитория в файл out. Токен уходит только на первый хост. */
-              public static void fetch(GitRepo g, String token, File out, Progress p) throws IOException {
-                  boolean useToken = token != null && !token.trim().isEmpty();
-                  String url = g.archiveUrl(useToken);
-                  String startHost = new URL(url).getHost();
-
-                  for (int hop = 0; hop < 6; hop++) {
-                      if (!url.startsWith("https://")) throw new IOException("Небезопасное перенаправление");
-                      URL u = new URL(url);
-                      HttpURLConnection c = (HttpURLConnection) u.openConnection();
-                      c.setInstanceFollowRedirects(false);
-                      c.setConnectTimeout(15000);
-                      c.setReadTimeout(30000);
-                      c.setRequestProperty("User-Agent", "FileManager-Android");
-                      if (useToken && u.getHost().equals(startHost)) g.addAuth(c, token.trim());
-
-                      int code = c.getResponseCode();
-                      if (code >= 300 && code < 400) {
-                          String loc = c.getHeaderField("Location");
-                          c.disconnect();
-                          if (loc == null) throw new IOException("Пустое перенаправление");
-                          url = new URL(u, loc).toString();
-                          continue;
-                      }
-                      if (code == 404) {
-                          c.disconnect();
-                          throw new IOException("Репозиторий не найден. Если он приватный, "
-                                  + "добавь токен в настройках.");
-                      }
-                      if (code == 401 || code == 403) {
-                          c.disconnect();
-                          throw new IOException("Нет доступа (HTTP " + code + "). "
-                                  + "Проверь токен в настройках.");
-                      }
-                      if (code != 200) {
-                          c.disconnect();
-                          throw new IOException("Ошибка сервера: HTTP " + code);
-                      }
-
-                      try (InputStream in = c.getInputStream();
-                           FileOutputStream fo = new FileOutputStream(out)) {
-                          byte[] buf = new byte[65536];
-                          long total = 0;
-                          int n;
-                          while ((n = in.read(buf)) != -1) {
-                              if (p != null && p.cancelled()) throw new IOException("Отменено");
-                              fo.write(buf, 0, n);
-                              total += n;
-                              if (p != null) p.onBytes(total);
-                          }
-                      } finally {
-                          c.disconnect();
-                      }
-
-                      try (FileInputStream chk = new FileInputStream(out)) {
-                          if (chk.read() != 'P' || chk.read() != 'K') {
-                              throw new IOException("Сервер вернул не архив. Проверь ссылку.");
-                          }
-                      }
-                      return;
-                  }
-                  throw new IOException("Слишком много перенаправлений");
-              }
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/MainActivity.java')"
-          cat > 'app/src/main/java/com/example/filemanager/MainActivity.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          import android.Manifest;
-          import android.app.Activity;
-          import android.app.AlertDialog;
-          import android.content.SharedPreferences;
-          import android.content.res.ColorStateList;
-          import android.content.Intent;
-          import android.graphics.Color;
-          import android.graphics.drawable.ColorDrawable;
-          import android.graphics.drawable.GradientDrawable;
-          import android.graphics.Typeface;
-          import android.net.Uri;
-          import android.os.Build;
-          import android.os.Environment;
-          import android.provider.Settings;
-          import android.text.InputType;
-          import android.text.format.Formatter;
-          import android.util.TypedValue;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.view.ViewGroup;
-          import android.webkit.MimeTypeMap;
-          import android.widget.ArrayAdapter;
-          import android.widget.Button;
-          import android.widget.EditText;
-          import android.widget.FrameLayout;
-          import android.widget.LinearLayout;
-          import android.widget.ListView;
-          import android.widget.PopupMenu;
-          import android.widget.ProgressBar;
-          import android.widget.ScrollView;
-          import android.widget.Switch;
-          import android.widget.TextView;
-          import android.widget.Toast;
-
-          import android.os.Bundle;
-
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.util.zip.ZipEntry;
-          import java.util.zip.ZipOutputStream;
-          import java.text.DateFormat;
-          import java.util.ArrayList;
-          import java.util.Date;
-          import java.util.Arrays;
-          import java.util.HashSet;
-          import java.util.List;
-          import java.util.Set;
-
-          public class MainActivity extends Activity {
-
-              private static final int BG = Color.parseColor("#303030");
-              private static final int ACCENT = Color.parseColor("#2F5FB3");
-
-              private static class Item {
-                  String name;
-                  boolean dir;
-                  long size;
-                  long mtime;
-              }
-
-              private final List<Item> items = new ArrayList<>();
-              private ArrayAdapter<Item> adapter;
-              private TextView pathView;
-              private String root;
-              private String current;
-
-              private String clipPath;
-              private boolean clipCut;
-              private Button pasteBtn;
-
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-
-                  getWindow().setStatusBarColor(BG);
-                  getWindow().setNavigationBarColor(BAR);
-                  getWindow().setBackgroundDrawable(new ColorDrawable(BG));
-
-                  prefs = getSharedPreferences("fm", MODE_PRIVATE);
-                  root = Environment.getExternalStorageDirectory().getAbsolutePath();
-                  current = root;
-                  buildUi();
-                  ensurePermission();
-              }
-
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  refresh();
-              }
-
-              private int dp(int v) {
-                  return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                          getResources().getDisplayMetrics());
-              }
-
-              private Button makeButton(String text, View.OnClickListener l) {
-                  Button b = new Button(this);
-                  b.setText(text);
-                  b.setAllCaps(false);
-                  b.setTextColor(Color.WHITE);
-                  b.setBackgroundColor(ACCENT);
-                  b.setOnClickListener(l);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                          ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                  lp.setMargins(dp(3), dp(3), dp(3), dp(3));
-                  b.setLayoutParams(lp);
-                  return b;
-              }
-
-              /** Круглая синяя кнопка с белым символом. */
-              private TextView circleButton(String text, View.OnClickListener l) {
-                  TextView t = new TextView(this);
-                  t.setText(text);
-                  t.setTextSize(28);
-                  t.setTextColor(Color.WHITE);
-                  t.setGravity(Gravity.CENTER);
-                  t.setIncludeFontPadding(false);
-                  GradientDrawable circle = new GradientDrawable();
-                  circle.setShape(GradientDrawable.OVAL);
-                  circle.setColor(ACCENT);
-                  t.setBackground(circle);
-                  t.setOnClickListener(l);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
-                  lp.setMargins(dp(6), dp(3), dp(6), dp(3));
-                  t.setLayoutParams(lp);
-                  return t;
-              }
-
-              private void buildUi() {
-                  LinearLayout rootLayout = new LinearLayout(this);
-                  rootLayout.setOrientation(LinearLayout.VERTICAL);
-                  rootLayout.setBackgroundColor(BG);
-                  rootLayout.setFitsSystemWindows(true);
-
-                  LinearLayout filesPage = new LinearLayout(this);
-                  filesPage.setOrientation(LinearLayout.VERTICAL);
-
-                  pathView = new TextView(this);
-                  pathView.setTextSize(16);
-                  pathView.setTextColor(Color.parseColor("#E8E8E8"));
-                  pathView.setPadding(dp(16), dp(14), dp(16), dp(8));
-                  filesPage.addView(pathView);
-
-                  LinearLayout bar = new LinearLayout(this);
-                  bar.setOrientation(LinearLayout.HORIZONTAL);
-                  bar.setPadding(dp(8), 0, dp(8), dp(4));
-                  bar.addView(circleButton("<", v -> goUp()));
-                  bar.addView(circleButton("+", v -> showCreateMenu(v)));
-                  pasteBtn = makeButton("Вставить", v -> paste());
-                  pasteBtn.setEnabled(false);
-                  pasteBtn.setAlpha(0.5f);
-                  bar.addView(pasteBtn);
-                  filesPage.addView(bar);
-
-                  ListView list = new ListView(this);
-                  adapter = new ArrayAdapter<Item>(this, 0, items) {
-                      @Override
-                      public View getView(int pos, View convert, ViewGroup parent) {
-                          LinearLayout row;
-                          TextView title;
-                          TextView sub;
-                          if (convert == null) {
-                              row = new LinearLayout(getContext());
-                              row.setOrientation(LinearLayout.VERTICAL);
-                              row.setPadding(dp(16), dp(10), dp(16), dp(10));
-                              title = new TextView(getContext());
-                              title.setTextSize(17);
-                              title.setTextColor(Color.parseColor("#E8E8E8"));
-                              title.setSingleLine(true);
-                              sub = new TextView(getContext());
-                              sub.setTextSize(12);
-                              sub.setTextColor(Color.parseColor("#A0A0A0"));
-                              row.addView(title);
-                              row.addView(sub);
-                              row.setTag(new TextView[]{title, sub});
-                          } else {
-                              row = (LinearLayout) convert;
-                              TextView[] t = (TextView[]) row.getTag();
-                              title = t[0];
-                              sub = t[1];
-                          }
-                          Item it = getItem(pos);
-                          title.setText(it.name);
-                          title.setGravity(Gravity.CENTER_VERTICAL);
-                          title.setCompoundDrawablePadding(dp(12));
-                          title.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                                  it.dir ? R.drawable.ic_folder : R.drawable.ic_file, 0, 0, 0);
-                          String date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-                                  .format(new Date(it.mtime * 1000L));
-                          sub.setText(it.dir ? date : Formatter.formatFileSize(getContext(), it.size)
-                                  + "  ·  " + date);
-                          return row;
-                      }
-                  };
-                  list.setBackgroundColor(BG);
-                  list.setDivider(new ColorDrawable(Color.parseColor("#444444")));
-                  list.setDividerHeight(1);
-                  list.setAdapter(adapter);
-                  list.setOnItemClickListener((p, v, pos, id) -> open(items.get(pos)));
-                  list.setOnItemLongClickListener((p, v, pos, id) -> {
-                      showMenu(items.get(pos));
-                      return true;
-                  });
-                  filesPage.addView(list, new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-                  filesPageView = filesPage;
-                  homePage = buildHomePage();
-                  settingsPage = buildSettingsPage();
-                  gitPage = buildGitPage();
-                  FrameLayout content = new FrameLayout(this);
-                  content.addView(homePage);
-                  content.addView(filesPageView);
-                  content.addView(settingsPage);
-                  content.addView(gitPage);
-                  rootLayout.addView(content, new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                  navBar = buildNavBar();
-                  rootLayout.addView(navBar);
-
-                  setContentView(rootLayout);
-                  showPage(PAGE_HOME);
-              }
-
-              // ---------- Страницы и нижняя панель ----------
-
-              private static final int BAR = Color.parseColor("#222222");
-              private static final int TEXT = Color.parseColor("#E8E8E8");
-              private static final int NAV_ON = Color.parseColor("#96A8E8");
-              private static final int NAV_OFF = Color.parseColor("#8A8A8A");
-              private static final int PAGE_HOME = 0;
-              private static final int PAGE_FILES = 1;
-              private static final int PAGE_SETTINGS = 2;
-              private static final int PAGE_GIT = 3;
-
-              private SharedPreferences prefs;
-              private View homePage;
-              private View filesPageView;
-              private View settingsPage;
-              private View gitPage;
-              private View navBar;
-              private EditText gitInput;
-              private TextView gitStatus;
-              private final TextView[] navItems = new TextView[3];
-              private TextView homeStatus;
-              private EditText setGitDir;
-              private EditText setToken;
-              private Switch setHidden;
-              private int page = PAGE_HOME;
-
-              private AlertDialog busy;
-              private TextView busyText;
-              private volatile boolean cancelled;
-
-              private View buildNavBar() {
-                  LinearLayout nav = new LinearLayout(this);
-                  nav.setOrientation(LinearLayout.HORIZONTAL);
-                  nav.setBackgroundColor(BAR);
-                  String[] labels = {"Дом", "Файлы", "Настройки"};
-                  int[] icons = {R.drawable.ic_nav_home, R.drawable.ic_nav_files,
-                          R.drawable.ic_nav_settings};
-                  for (int i = 0; i < 3; i++) {
-                      final int target = i;
-                      TextView t = new TextView(this);
-                      t.setText(labels[i]);
-                      t.setTextSize(11);
-                      t.setGravity(Gravity.CENTER);
-                      t.setCompoundDrawablesWithIntrinsicBounds(0, icons[i], 0, 0);
-                      t.setCompoundDrawablePadding(dp(2));
-                      t.setPadding(0, dp(8), 0, dp(8));
-                      t.setOnClickListener(v -> showPage(target));
-                      nav.addView(t, new LinearLayout.LayoutParams(0, dp(62), 1f));
-                      navItems[i] = t;
-                  }
-                  return nav;
-              }
-
-              private void showPage(int p) {
-                  page = p;
-                  homePage.setVisibility(p == PAGE_HOME ? View.VISIBLE : View.GONE);
-                  filesPageView.setVisibility(p == PAGE_FILES ? View.VISIBLE : View.GONE);
-                  settingsPage.setVisibility(p == PAGE_SETTINGS ? View.VISIBLE : View.GONE);
-                  gitPage.setVisibility(p == PAGE_GIT ? View.VISIBLE : View.GONE);
-                  navBar.setVisibility(p == PAGE_GIT ? View.GONE : View.VISIBLE); // git — на весь экран
-                  for (int i = 0; i < 3; i++) {
-                      int c = i == p ? NAV_ON : NAV_OFF;
-                      navItems[i].setTextColor(c);
-                      navItems[i].setCompoundDrawableTintList(ColorStateList.valueOf(c));
-                  }
-                  if (p == PAGE_FILES) refresh();
-                  else if (p == PAGE_HOME) updateHomeStatus();
-                  else if (p == PAGE_GIT) {
-                      gitInput.setText(prefs.getString("git_url", ""));
-                      updateHomeStatus();
-                  } else loadSettings();
-              }
-
-              /** Плитка: прямоугольная, острые углы, без тени. */
-              private Button tile(String text, View.OnClickListener l) {
-                  Button b = new Button(this);
-                  b.setText(text);
-                  b.setAllCaps(false);
-                  b.setTextSize(19);
-                  b.setTypeface(Typeface.DEFAULT_BOLD);
-                  b.setTextColor(Color.WHITE);
-                  b.setBackgroundColor(ACCENT);
-                  b.setStateListAnimator(null);
-                  b.setOnClickListener(l);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(120), 1f);
-                  lp.setMargins(dp(4), dp(4), dp(4), dp(4));
-                  b.setLayoutParams(lp);
-                  return b;
-              }
-
-              private Button bigButton(String text, View.OnClickListener l) {
-                  Button b = new Button(this);
-                  b.setText(text);
-                  b.setAllCaps(false);
-                  b.setTextSize(17);
-                  b.setTextColor(Color.WHITE);
-                  b.setBackgroundColor(ACCENT);
-                  b.setStateListAnimator(null);
-                  b.setOnClickListener(l);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
-                  lp.setMargins(0, dp(8), 0, dp(8));
-                  b.setLayoutParams(lp);
-                  return b;
-              }
-
-              private TextView label(String text, int sp, boolean bold) {
-                  TextView t = new TextView(this);
-                  t.setText(text);
-                  t.setTextSize(sp);
-                  t.setTextColor(TEXT);
-                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
-                  return t;
-              }
-
-              private View buildHomePage() {
-                  LinearLayout p = new LinearLayout(this);
-                  p.setOrientation(LinearLayout.VERTICAL);
-                  p.setGravity(Gravity.CENTER);
-                  p.setPadding(dp(24), dp(24), dp(24), dp(24));
-
-                  TextView title = label("Дом", 30, true);
-                  title.setGravity(Gravity.CENTER);
-                  p.addView(title);
-
-                  homeStatus = new TextView(this);
-                  homeStatus.setTextSize(14);
-                  homeStatus.setTextColor(Color.parseColor("#A0A0A0"));
-                  homeStatus.setGravity(Gravity.CENTER);
-                  homeStatus.setPadding(0, dp(8), 0, dp(24));
-                  p.addView(homeStatus);
-
-                  LinearLayout row = new LinearLayout(this);
-                  row.setOrientation(LinearLayout.HORIZONTAL);
-                  row.addView(tile("Git", v -> showPage(PAGE_GIT)));
-                  p.addView(row);
-                  return p;
-              }
-
-              private View buildGitPage() {
-                  LinearLayout p = new LinearLayout(this);
-                  p.setOrientation(LinearLayout.VERTICAL);
-                  p.setPadding(dp(16), dp(16), dp(16), dp(16));
-
-                  LinearLayout head = new LinearLayout(this);
-                  head.setOrientation(LinearLayout.HORIZONTAL);
-                  head.setGravity(Gravity.CENTER_VERTICAL);
-                  TextView back = label("←", 28, true);
-                  back.setPadding(dp(8), dp(4), dp(24), dp(4));
-                  back.setOnClickListener(v -> showPage(PAGE_HOME));
-                  head.addView(back);
-                  head.addView(label("Git", 26, true));
-                  p.addView(head);
-
-                  TextView hint = label("Ссылка на репозиторий", 14, false);
-                  hint.setTextColor(Color.parseColor("#A0A0A0"));
-                  hint.setPadding(0, dp(24), 0, 0);
-                  p.addView(hint);
-
-                  gitInput = new EditText(this);
-                  gitInput.setSingleLine(true);
-                  gitInput.setTextColor(TEXT);
-                  gitInput.setHint("https://github.com/пользователь/репозиторий");
-                  gitInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-                  p.addView(gitInput);
-
-                  gitStatus = new TextView(this);
-                  gitStatus.setTextSize(14);
-                  gitStatus.setTextColor(Color.parseColor("#A0A0A0"));
-                  gitStatus.setPadding(0, dp(8), 0, dp(16));
-                  p.addView(gitStatus);
-
-                  LinearLayout row = new LinearLayout(this);
-                  row.setOrientation(LinearLayout.HORIZONTAL);
-                  row.addView(tile("Подключить", v -> saveGitLink()));
-                  row.addView(tile("Скачать git", v -> {
-                      if (saveGitLink()) downloadGit();
-                  }));
-                  p.addView(row);
-                  return p;
-              }
-
-              /** Сохраняет ссылку из поля; false, если ссылка не подходит. */
-              private boolean saveGitLink() {
-                  String s = gitInput.getText().toString().trim();
-                  GitRepo g = GitRepo.parse(s);
-                  if (g == null) {
-                      toast("Вставь ссылку на репозиторий");
-                      return false;
-                  }
-                  prefs.edit().putString("git_url", s).apply();
-                  updateHomeStatus();
-                  toast("Подключено: " + g.title());
-                  return true;
-              }
-
-              private void updateHomeStatus() {
-                  GitRepo g = GitRepo.parse(prefs.getString("git_url", ""));
-                  String text = g == null ? "git не подключён"
-                          : "Подключён: " + g.title() + (g.branch != null ? " (" + g.branch + ")" : "");
-                  homeStatus.setText(text);
-                  if (gitStatus != null) gitStatus.setText(text);
-              }
-
-              private View buildSettingsPage() {
-                  ScrollView sv = new ScrollView(this);
-                  LinearLayout p = new LinearLayout(this);
-                  p.setOrientation(LinearLayout.VERTICAL);
-                  p.setPadding(dp(20), dp(20), dp(20), dp(20));
-                  sv.addView(p);
-
-                  p.addView(label("Настройки", 26, true));
-
-                  TextView l1 = label("Папка для скачанных git-репозиториев", 14, false);
-                  l1.setPadding(0, dp(20), 0, 0);
-                  p.addView(l1);
-                  setGitDir = new EditText(this);
-                  setGitDir.setSingleLine(true);
-                  setGitDir.setTextColor(TEXT);
-                  p.addView(setGitDir);
-
-                  TextView l2 = label("Токен доступа (только для приватных репозиториев)", 14, false);
-                  l2.setPadding(0, dp(20), 0, 0);
-                  p.addView(l2);
-                  setToken = new EditText(this);
-                  setToken.setSingleLine(true);
-                  setToken.setTextColor(TEXT);
-                  setToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-                  p.addView(setToken);
-
-                  setHidden = new Switch(this);
-                  setHidden.setText("Показывать скрытые файлы");
-                  setHidden.setTextColor(TEXT);
-                  setHidden.setPadding(0, dp(20), 0, dp(20));
-                  p.addView(setHidden);
-
-                  p.addView(bigButton("Сохранить", v -> saveSettings()));
-                  return sv;
-              }
-
-              private void loadSettings() {
-                  setGitDir.setText(prefs.getString("git_dir", root + "/Git"));
-                  setToken.setText(prefs.getString("git_token", ""));
-                  setHidden.setChecked(prefs.getBoolean("show_hidden", true));
-              }
-
-              private void saveSettings() {
-                  String dir = setGitDir.getText().toString().trim();
-                  if (dir.isEmpty()) dir = root + "/Git";
-                  prefs.edit()
-                          .putString("git_dir", dir)
-                          .putString("git_token", setToken.getText().toString().trim())
-                          .putBoolean("show_hidden", setHidden.isChecked())
-                          .apply();
-                  toast("Сохранено");
-                  refresh();
-              }
-
-              // ---------- git ----------
-
-              private void downloadGit() {
-                  final GitRepo g = GitRepo.parse(prefs.getString("git_url", ""));
-                  if (g == null) {
-                      toast("Сначала вставь ссылку на репозиторий");
-                      showPage(PAGE_GIT);
-                      return;
-                  }
-                  final String token = prefs.getString("git_token", "");
-                  File base = new File(prefs.getString("git_dir", root + "/Git"));
-                  File dest = new File(base, g.repo);
-                  int n = 2;
-                  while (dest.exists()) dest = new File(base, g.repo + "_" + (n++));
-                  final File target = dest;
-
-                  showBusy("Скачивание git", g.title());
-                  new Thread(() -> {
-                      File tmp = new File(getCacheDir(), "git_download.zip");
-                      String error = null;
-                      try {
-                          GitRepo.fetch(g, token, tmp, new GitRepo.Progress() {
-                              @Override
-                              public void onBytes(long total) {
-                                  setBusyText("Скачано: " + Formatter.formatFileSize(MainActivity.this, total));
-                              }
-
-                              @Override
-                              public boolean cancelled() {
-                                  return cancelled;
-                              }
-                          });
-                          setBusyText("Распаковка…");
-                          ArchiveUtil.extractZipStripTop(tmp, target);
-                      } catch (Throwable e) {
-                          error = e.getMessage() != null ? e.getMessage() : e.toString();
-                          if (target.exists()) NativeFs.remove(target.getAbsolutePath());
-                      } finally {
-                          tmp.delete();
-                      }
-                      final String err = error;
-                      runOnUiThread(() -> {
-                          hideBusy();
-                          if (err == null) showGitDone(target);
-                          else if (cancelled) toast("Отменено");
-                          else new AlertDialog.Builder(this)
-                                  .setTitle("Не удалось скачать")
-                                  .setMessage(err)
-                                  .setPositiveButton("OK", null)
-                                  .show();
-                      });
-                  }).start();
-              }
-
-              private void showGitDone(File target) {
-                  new AlertDialog.Builder(this)
-                          .setTitle("Готово")
-                          .setMessage("Репозиторий сохранён в:\n" + target.getAbsolutePath())
-                          .setPositiveButton("Открыть в Файлах", (d, w) -> {
-                              current = target.getAbsolutePath();
-                              showPage(PAGE_FILES);
-                          })
-                          .setNegativeButton("OK", null)
-                          .show();
-              }
-
-              private void showBusy(String title, String message) {
-                  cancelled = false;
-                  LinearLayout l = new LinearLayout(this);
-                  l.setOrientation(LinearLayout.HORIZONTAL);
-                  l.setGravity(Gravity.CENTER_VERTICAL);
-                  l.setPadding(dp(24), dp(16), dp(24), dp(8));
-                  l.addView(new ProgressBar(this));
-                  busyText = new TextView(this);
-                  busyText.setTextColor(Color.WHITE);
-                  busyText.setTextSize(15);
-                  busyText.setText(message);
-                  busyText.setPadding(dp(16), 0, 0, 0);
-                  l.addView(busyText);
-                  busy = new AlertDialog.Builder(this)
-                          .setTitle(title)
-                          .setView(l)
-                          .setCancelable(false)
-                          .setNegativeButton("Отмена", (d, w) -> cancelled = true)
-                          .create();
-                  busy.show();
-              }
-
-              private void setBusyText(String s) {
-                  runOnUiThread(() -> {
-                      if (busyText != null) busyText.setText(s);
-                  });
-              }
-
-              private void hideBusy() {
-                  if (busy != null) {
-                      busy.dismiss();
-                      busy = null;
-                  }
-              }
-
-              // ---------- Разрешения ----------
-
-              private boolean hasAccess() {
-                  if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
-                  return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                          == android.content.pm.PackageManager.PERMISSION_GRANTED;
-              }
-
-              private void ensurePermission() {
-                  if (hasAccess()) return;
-                  if (Build.VERSION.SDK_INT >= 30) {
-                      new AlertDialog.Builder(this)
-                              .setTitle("Нужен доступ к файлам")
-                              .setMessage("Разреши приложению доступ ко всем файлам.")
-                              .setPositiveButton("Открыть настройки", (d, w) -> {
-                                  Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                          Uri.parse("package:" + getPackageName()));
-                                  startActivity(i);
-                              })
-                              .setCancelable(false)
-                              .show();
-                  } else {
-                      requestPermissions(new String[]{
-                              Manifest.permission.READ_EXTERNAL_STORAGE,
-                              Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
-                  }
-              }
-
-              @Override
-              public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-                  super.onRequestPermissionsResult(code, perms, results);
-                  refresh();
-              }
-
-              // ---------- Навигация ----------
-
-              private void refresh() {
-                  pathView.setText(current);
-                  items.clear();
-                  boolean showHidden = prefs == null || prefs.getBoolean("show_hidden", true);
-                  String[] raw = NativeFs.list(current);
-                  if (raw != null) {
-                      for (String line : raw) {
-                          String[] p = line.split("\t");
-                          if (p.length < 4) continue;
-                          if (!showHidden && p[0].startsWith(".")) continue;
-                          Item it = new Item();
-                          it.name = p[0];
-                          it.dir = "1".equals(p[1]);
-                          try {
-                              it.size = Long.parseLong(p[2]);
-                              it.mtime = Long.parseLong(p[3]);
-                          } catch (NumberFormatException ignored) {
-                          }
-                          items.add(it);
-                      }
-                  }
-                  adapter.notifyDataSetChanged();
-              }
-
-              private void goUp() {
-                  if (current.equals("/") ) return;
-                  File parent = new File(current).getParentFile();
-                  if (parent != null) {
-                      current = parent.getAbsolutePath();
-                      refresh();
-                  }
-              }
-
-              @Override
-              public void onBackPressed() {
-                  // Из приложения кнопкой «назад» выйти нельзя: на «Доме» она ничего не делает.
-                  if (page == PAGE_FILES) {
-                      if (current.equals(root) || current.equals("/")) showPage(PAGE_HOME);
-                      else goUp();
-                  } else if (page == PAGE_SETTINGS || page == PAGE_GIT) {
-                      showPage(PAGE_HOME);
-                  }
-              }
-
-              private String full(Item it) {
-                  return new File(current, it.name).getAbsolutePath();
-              }
-
-              private static final long MAX_TEXT = 2L * 1024 * 1024;
-              private static final Set<String> TEXT_EXT = new HashSet<>(Arrays.asList(
-                      "txt", "lua", "json", "xml", "md", "log", "cfg", "conf", "ini", "properties",
-                      "c", "h", "cpp", "hpp", "cc", "java", "kt", "kts", "gradle", "py", "js", "ts",
-                      "html", "htm", "css", "sh", "bat", "yml", "yaml", "csv", "tsv", "toml", "sql",
-                      "rb", "php", "go", "rs", "smali", "gitignore", "lst", "srt", "cmake", "mk"));
-
-              private static String extOf(String name) {
-                  int dot = name.lastIndexOf('.');
-                  return dot < 0 ? "" : name.substring(dot + 1).toLowerCase();
-              }
-
-              private static boolean looksLikeText(File f) {
-                  if (f.length() > MAX_TEXT) return false;
-                  try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
-                      byte[] buf = new byte[4096];
-                      int n = in.read(buf);
-                      for (int i = 0; i < n; i++) {
-                          if (buf[i] == 0) return false;
-                      }
-                      return true;
-                  } catch (java.io.IOException e) {
-                      return false;
-                  }
-              }
-
-              private void open(Item it) {
-                  if (it.dir) {
-                      current = full(it);
-                      refresh();
-                      return;
-                  }
-                  File f = new File(full(it));
-                  String ext = extOf(it.name);
-                  if (ext.equals("apk")) {
-                      installApk(f);
-                      return;
-                  }
-                  if (ArchiveUtil.isArchive(it.name)) {
-                      archiveMenu(f);
-                      return;
-                  }
-                  if (TEXT_EXT.contains(ext)) {
-                      openText(f);
-                      return;
-                  }
-                  String mime = ext.isEmpty() ? null
-                          : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-                  if (mime == null && looksLikeText(f)) {
-                      openText(f);
-                      return;
-                  }
-                  openExternal(f, mime);
-              }
-
-              private void archiveMenu(File f) {
-                  new AlertDialog.Builder(this)
-                          .setTitle(f.getName())
-                          .setItems(new String[]{"Распаковать", "Посмотреть содержимое"}, (d, w) -> {
-                              if (w == 0) extractArchive(f);
-                              else showArchive(f);
-                          })
-                          .show();
-              }
-
-              private void extractArchive(File f) {
-                  String base = ArchiveUtil.baseName(f.getName());
-                  File dest = new File(current, base);
-                  int n = 1;
-                  while (dest.exists()) dest = new File(current, base + "_" + (n++));
-                  final File target = dest;
-                  final AlertDialog prog = new AlertDialog.Builder(this)
-                          .setMessage("Распаковка…")
-                          .setCancelable(false)
-                          .show();
-                  new Thread(() -> {
-                      final String[] err = {null};
-                      try {
-                          ArchiveUtil.extract(f, target);
-                      } catch (Throwable e) {
-                          err[0] = String.valueOf(e.getMessage());
-                      }
-                      runOnUiThread(() -> {
-                          prog.dismiss();
-                          toast(err[0] == null ? "Распаковано в " + target.getName()
-                                  : "Ошибка: " + err[0]);
-                          refresh();
-                      });
-                  }).start();
-              }
-
-              private void showArchive(File f) {
-                  final AlertDialog prog = new AlertDialog.Builder(this)
-                          .setMessage("Чтение архива…")
-                          .setCancelable(false)
-                          .show();
-                  new Thread(() -> {
-                      final List<String> names = new ArrayList<>();
-                      final String[] err = {null};
-                      try {
-                          names.addAll(ArchiveUtil.list(f));
-                      } catch (Throwable e) {
-                          err[0] = String.valueOf(e.getMessage());
-                      }
-                      runOnUiThread(() -> {
-                          prog.dismiss();
-                          if (err[0] != null) {
-                              toast("Ошибка: " + err[0]);
-                              return;
-                          }
-                          if (names.isEmpty()) {
-                              toast("Архив пуст");
-                              return;
-                          }
-                          List<String> shown = new ArrayList<>(
-                                  names.subList(0, Math.min(names.size(), 500)));
-                          if (names.size() > 500) shown.add("… и ещё " + (names.size() - 500));
-                          new AlertDialog.Builder(this)
-                                  .setTitle(f.getName() + " (" + names.size() + ")")
-                                  .setItems(shown.toArray(new String[0]), null)
-                                  .setPositiveButton("Распаковать", (d, w) -> extractArchive(f))
-                                  .setNegativeButton("Закрыть", null)
-                                  .show();
-                      });
-                  }).start();
-              }
-
-              private void openText(File f) {
-                  if (f.length() > MAX_TEXT) {
-                      toast("Файл слишком большой для редактора (больше 2 МБ)");
-                      return;
-                  }
-                  Intent i = new Intent(this, TextEditorActivity.class);
-                  i.putExtra("path", f.getAbsolutePath());
-                  startActivity(i);
-              }
-
-              private void openExternal(File f, String mime) {
-                  Intent i = new Intent(Intent.ACTION_VIEW);
-                  i.setDataAndType(FmProvider.uriFor(f), mime == null ? "*/*" : mime);
-                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                  try {
-                      startActivity(i);
-                  } catch (Exception e) {
-                      toast("Нет приложения для открытия этого файла");
-                  }
-              }
-
-              private void installApk(File f) {
-                  if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-                      new AlertDialog.Builder(this)
-                              .setTitle("Разреши установку")
-                              .setMessage("Чтобы ставить APK, включи для этого приложения "
-                                      + "«Установка неизвестных приложений».")
-                              .setPositiveButton("Открыть настройки", (d, w) -> startActivity(new Intent(
-                                      Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                      Uri.parse("package:" + getPackageName()))))
-                              .setNegativeButton("Отмена", null)
-                              .show();
-                      return;
-                  }
-                  new AlertDialog.Builder(this)
-                          .setTitle("Установить?")
-                          .setMessage(f.getName())
-                          .setPositiveButton("Установить", (d, w) -> {
-                              Intent i = new Intent(Intent.ACTION_VIEW);
-                              i.setDataAndType(FmProvider.uriFor(f),
-                                      "application/vnd.android.package-archive");
-                              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                              try {
-                                  startActivity(i);
-                              } catch (Exception e) {
-                                  toast("Не удалось запустить установщик");
-                              }
-                          })
-                          .setNegativeButton("Отмена", null)
-                          .show();
-              }
-
-              // ---------- Операции ----------
-
-              private void showMenu(Item it) {
-                  List<String> list = new ArrayList<>(Arrays.asList(
-                          "Копировать", "Вырезать", "Переименовать", "Размер", "Удалить"));
-                  if (!it.dir) list.add("Открыть как текст");
-                  String[] actions = list.toArray(new String[0]);
-                  new AlertDialog.Builder(this)
-                          .setTitle(it.name)
-                          .setItems(actions, (d, which) -> {
-                              switch (which) {
-                                  case 0: setClip(it, false); break;
-                                  case 1: setClip(it, true); break;
-                                  case 2: rename(it); break;
-                                  case 3: toast(Formatter.formatFileSize(this, NativeFs.size(full(it)))); break;
-                                  case 4: confirmDelete(it); break;
-                                  case 5: openText(new File(full(it))); break;
-                              }
-                          })
-                          .show();
-              }
-
-              private void setClip(Item it, boolean cut) {
-                  clipPath = full(it);
-                  clipCut = cut;
-                  pasteBtn.setEnabled(true);
-                  pasteBtn.setAlpha(1f);
-                  toast(cut ? "Вырезано" : "Скопировано");
-              }
-
-              private void paste() {
-                  if (clipPath == null) return;
-                  String name = new File(clipPath).getName();
-                  String dst = new File(current, name).getAbsolutePath();
-                  if (dst.equals(clipPath) && clipCut) return;
-                  int n = 1;
-                  while (NativeFs.exists(dst)) {
-                      dst = new File(current, "copy" + (n++) + "_" + name).getAbsolutePath();
-                  }
-                  boolean ok = clipCut ? NativeFs.move(clipPath, dst) : NativeFs.copy(clipPath, dst);
-                  if (ok && clipCut) {
-                      clipPath = null;
-                      pasteBtn.setEnabled(false);
-                      pasteBtn.setAlpha(0.5f);
-                  }
-                  toast(ok ? "Готово" : "Не удалось");
-                  refresh();
-              }
-
-              private void confirmDelete(Item it) {
-                  new AlertDialog.Builder(this)
-                          .setTitle("Удалить?")
-                          .setMessage(it.name)
-                          .setPositiveButton("Удалить", (d, w) -> {
-                              toast(NativeFs.remove(full(it)) ? "Удалено" : "Не удалось");
-                              refresh();
-                          })
-                          .setNegativeButton("Отмена", null)
-                          .show();
-              }
-
-              private void askName(String title, String initial, java.util.function.Consumer<String> cb) {
-                  EditText input = new EditText(this);
-                  input.setText(initial);
-                  input.setSelectAllOnFocus(true);
-                  new AlertDialog.Builder(this)
-                          .setTitle(title)
-                          .setView(input)
-                          .setPositiveButton("OK", (d, w) -> {
-                              String s = input.getText().toString().trim();
-                              if (!s.isEmpty() && !s.contains("/")) cb.accept(s);
-                          })
-                          .setNegativeButton("Отмена", null)
-                          .show();
-              }
-
-              private void rename(Item it) {
-                  askName("Новое имя", it.name, s -> {
-                      toast(NativeFs.move(full(it), new File(current, s).getAbsolutePath())
-                              ? "Готово" : "Не удалось");
-                      refresh();
-                  });
-              }
-
-              private void showCreateMenu(View anchor) {
-                  PopupMenu pm = new PopupMenu(this, anchor);
-                  pm.getMenu().add(0, 0, 0, "Создать папку");
-                  pm.getMenu().add(0, 1, 1, "Создать файл");
-                  pm.getMenu().add(0, 2, 2, "Создать zip");
-                  pm.setOnMenuItemClickListener(item -> {
-                      switch (item.getItemId()) {
-                          case 0: newFolder(); break;
-                          case 1: newFile(); break;
-                          default: newZip(); break;
-                      }
-                      return true;
-                  });
-                  pm.show();
-              }
-
-              private void newFolder() {
-                  askName("Новая папка", "", s -> {
-                      toast(NativeFs.mkdir(new File(current, s).getAbsolutePath())
-                              ? "Создана" : "Не удалось");
-                      refresh();
-                  });
-              }
-
-              private void newFile() {
-                  askName("Новый файл", "", s -> {
-                      String path = new File(current, s).getAbsolutePath();
-                      if (NativeFs.exists(path)) {
-                          toast("Уже существует");
-                          return;
-                      }
-                      toast(NativeFs.touch(path) ? "Создан" : "Не удалось");
-                      refresh();
-                  });
-              }
-
-              private void newZip() {
-                  if (items.isEmpty()) {
-                      toast("Папка пуста");
-                      return;
-                  }
-                  final List<Item> snapshot = new ArrayList<>(items);
-                  String[] names = new String[snapshot.size()];
-                  for (int i = 0; i < names.length; i++) {
-                      names[i] = (snapshot.get(i).dir ? "[папка] " : "") + snapshot.get(i).name;
-                  }
-                  final boolean[] checked = new boolean[names.length];
-                  new AlertDialog.Builder(this)
-                          .setTitle("Что добавить в zip")
-                          .setMultiChoiceItems(names, checked, (d, i, c) -> checked[i] = c)
-                          .setPositiveButton("Далее", (d, w) -> {
-                              final List<File> chosen = new ArrayList<>();
-                              for (int i = 0; i < checked.length; i++) {
-                                  if (checked[i]) chosen.add(new File(current, snapshot.get(i).name));
-                              }
-                              if (chosen.isEmpty()) {
-                                  toast("Ничего не выбрано");
-                                  return;
-                              }
-                              askName("Имя архива", "archive", name -> {
-                                  String fn = name.toLowerCase().endsWith(".zip") ? name : name + ".zip";
-                                  final File out = new File(current, fn);
-                                  if (out.exists()) {
-                                      toast("Уже существует");
-                                      return;
-                                  }
-                                  toast("Создаю архив…");
-                                  new Thread(() -> {
-                                      boolean ok = true;
-                                      try {
-                                          zipTo(out, chosen);
-                                      } catch (Exception e) {
-                                          ok = false;
-                                          out.delete();
-                                      }
-                                      final boolean res = ok;
-                                      runOnUiThread(() -> {
-                                          toast(res ? "Архив создан" : "Не удалось создать архив");
-                                          refresh();
-                                      });
-                                  }).start();
-                              });
-                          })
-                          .setNegativeButton("Отмена", null)
-                          .show();
-              }
-
-              private void zipTo(File out, List<File> sources) throws IOException {
-                  try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(out))) {
-                      for (File f : sources) addToZip(z, f, f.getName());
-                  }
-              }
-
-              private void addToZip(ZipOutputStream z, File f, String entry) throws IOException {
-                  if (f.isDirectory()) {
-                      z.putNextEntry(new ZipEntry(entry + "/"));
-                      z.closeEntry();
-                      File[] kids = f.listFiles();
-                      if (kids != null) {
-                          for (File k : kids) addToZip(z, k, entry + "/" + k.getName());
-                      }
-                  } else {
-                      z.putNextEntry(new ZipEntry(entry));
-                      try (FileInputStream in = new FileInputStream(f)) {
-                          byte[] buf = new byte[65536];
-                          int n;
-                          while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
-                      }
-                      z.closeEntry();
-                  }
-              }
-
-              private void toast(String s) {
-                  Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
-              }
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/NativeFs.java')"
-          cat > 'app/src/main/java/com/example/filemanager/NativeFs.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          /** Мост к C++ ядру (libfmcore.so). */
-          public final class NativeFs {
-              static {
-                  System.loadLibrary("fmcore");
-              }
-
-              private NativeFs() {}
-
-              /** Строки "имя\tдиректория\tразмер\tдата"; null, если папку не открыть. */
-              public static native String[] list(String path);
-              public static native boolean remove(String path);
-              public static native boolean copy(String src, String dst);
-              public static native boolean move(String src, String dst);
-              public static native boolean mkdir(String path);
-              public static native long size(String path);
-              public static native boolean exists(String path);
-              public static native boolean touch(String path);
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/TextEditorActivity.java')"
-          cat > 'app/src/main/java/com/example/filemanager/TextEditorActivity.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          import android.app.Activity;
-          import android.app.AlertDialog;
-          import android.graphics.Color;
-          import android.graphics.drawable.ColorDrawable;
-          import android.graphics.Typeface;
-          import android.os.Bundle;
-          import android.text.Editable;
-          import android.text.InputType;
-          import android.text.TextWatcher;
-          import android.util.TypedValue;
-          import android.view.Gravity;
-          import android.view.ViewGroup;
-          import android.widget.Button;
-          import android.widget.EditText;
-          import android.widget.LinearLayout;
-          import android.widget.TextView;
-          import android.widget.Toast;
-
-          import java.io.ByteArrayOutputStream;
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.nio.charset.StandardCharsets;
-
-          /** Простой текстовый редактор: lua, txt, json, код и любые другие текстовые файлы. */
-          public class TextEditorActivity extends Activity {
-
-              private static final int BG = Color.parseColor("#303030");
-              private static final int ACCENT = Color.parseColor("#2F5FB3");
-
-              private File file;
-              private EditText edit;
-              private TextView title;
-              private boolean dirty = false;
-              private boolean loading = true;
-
-              private int dp(int v) {
-                  return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                          getResources().getDisplayMetrics());
-              }
-
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  String path = getIntent().getStringExtra("path");
-                  if (path == null) {
-                      finish();
-                      return;
-                  }
-                  file = new File(path);
-
-                  getWindow().setStatusBarColor(BG);
-                  getWindow().setNavigationBarColor(BG);
-                  getWindow().setBackgroundDrawable(new ColorDrawable(BG));
-
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setBackgroundColor(BG);
-                  root.setFitsSystemWindows(true);
-
-                  LinearLayout bar = new LinearLayout(this);
-                  bar.setOrientation(LinearLayout.HORIZONTAL);
-                  bar.setGravity(Gravity.CENTER_VERTICAL);
-                  bar.setPadding(dp(16), dp(8), dp(8), dp(8));
-
-                  title = new TextView(this);
-                  title.setTextSize(16);
-                  title.setTextColor(Color.parseColor("#E8E8E8"));
-                  title.setSingleLine(true);
-                  title.setText(file.getName());
-                  bar.addView(title, new LinearLayout.LayoutParams(0,
-                          ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-                  Button save = new Button(this);
-                  save.setText("Сохранить");
-                  save.setAllCaps(false);
-                  save.setTextColor(Color.WHITE);
-                  save.setBackgroundColor(ACCENT);
-                  save.setOnClickListener(v -> save());
-                  bar.addView(save);
-                  root.addView(bar);
-
-                  edit = new EditText(this);
-                  edit.setTypeface(Typeface.MONOSPACE);
-                  edit.setTextSize(14);
-                  edit.setTextColor(Color.parseColor("#E8E8E8"));
-                  edit.setBackgroundColor(Color.parseColor("#262626"));
-                  edit.setGravity(Gravity.TOP | Gravity.START);
-                  edit.setPadding(dp(12), dp(10), dp(12), dp(10));
-                  edit.setInputType(InputType.TYPE_CLASS_TEXT
-                          | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                          | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                          | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-                  lp.setMargins(dp(8), 0, dp(8), dp(8));
-                  root.addView(edit, lp);
-
-                  setContentView(root);
-                  getWindow().setSoftInputMode(
-                          android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-
-                  try {
-                      edit.setText(readAll(file));
-                  } catch (IOException e) {
-                      Toast.makeText(this, "Не удалось прочитать файл", Toast.LENGTH_LONG).show();
-                      finish();
-                      return;
-                  }
-                  loading = false;
-                  edit.addTextChangedListener(new TextWatcher() {
-                      @Override
-                      public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-                      }
-
-                      @Override
-                      public void onTextChanged(CharSequence s, int a, int b, int c) {
-                      }
-
-                      @Override
-                      public void afterTextChanged(Editable s) {
-                          if (!loading) setDirty(true);
-                      }
-                  });
-              }
-
-              private static String readAll(File f) throws IOException {
-                  try (FileInputStream in = new FileInputStream(f)) {
-                      ByteArrayOutputStream out = new ByteArrayOutputStream();
-                      byte[] buf = new byte[65536];
-                      int n;
-                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                      return new String(out.toByteArray(), StandardCharsets.UTF_8);
-                  }
-              }
-
-              private void setDirty(boolean d) {
-                  dirty = d;
-                  title.setText((d ? "• " : "") + file.getName());
-              }
-
-              private boolean save() {
-                  try (FileOutputStream out = new FileOutputStream(file)) {
-                      out.write(edit.getText().toString().getBytes(StandardCharsets.UTF_8));
-                  } catch (IOException e) {
-                      Toast.makeText(this, "Не удалось сохранить", Toast.LENGTH_LONG).show();
-                      return false;
-                  }
-                  setDirty(false);
-                  Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show();
-                  return true;
-              }
-
-              @Override
-              public void onBackPressed() {
-                  if (!dirty) {
-                      super.onBackPressed();
-                      return;
-                  }
-                  new AlertDialog.Builder(this)
-                          .setTitle("Сохранить изменения?")
-                          .setPositiveButton("Сохранить", (d, w) -> {
-                              if (save()) finish();
-                          })
-                          .setNegativeButton("Не сохранять", (d, w) -> finish())
-                          .setNeutralButton("Отмена", null)
-                          .show();
-              }
-          }
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_file.xml')"
-          cat > 'app/src/main/res/drawable/ic_file.xml' <<'FM_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="32dp"
-              android:height="32dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <!-- листок -->
-              <path
-                  android:fillColor="#DDF0FB"
-                  android:strokeColor="#7FB5D6"
-                  android:strokeWidth="1"
-                  android:strokeLineJoin="round"
-                  android:pathData="M7,3 L14,3 L19,8 L19,19 Q19,21 17,21 L7,21 Q5,21 5,19 L5,5 Q5,3 7,3 Z" />
-              <!-- загнутый угол -->
-              <path
-                  android:fillColor="#A9D3EE"
-                  android:strokeColor="#7FB5D6"
-                  android:strokeWidth="1"
-                  android:strokeLineJoin="round"
-                  android:pathData="M14,3 L14,6.5 Q14,8 15.5,8 L19,8 Z" />
-              <!-- строки текста -->
-              <path
-                  android:strokeColor="#8FA4B8"
-                  android:strokeWidth="1.3"
-                  android:strokeLineCap="round"
-                  android:pathData="M8.5,11 L15.5,11 M8.5,13.6 L15.5,13.6 M8.5,16.2 L15.5,16.2 M8.5,18.8 L12,18.8" />
-          </vector>
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_folder.xml')"
-          cat > 'app/src/main/res/drawable/ic_folder.xml' <<'FM_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="32dp"
-              android:height="32dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <!-- задняя часть с вкладкой -->
-              <path
-                  android:fillColor="#5F78C9"
-                  android:pathData="M3,6 Q3,4 5,4 L9.5,4 Q10.3,4 10.8,4.7 L11.8,6 L19,6 Q21,6 21,8 L21,18 Q21,20 19,20 L5,20 Q3,20 3,18 Z" />
-              <!-- передняя панель -->
-              <path
-                  android:fillColor="#96A8E8"
-                  android:pathData="M3,10 Q3,8.5 4.5,8.5 L19.5,8.5 Q21,8.5 21,10 L21,18 Q21,20 19,20 L5,20 Q3,20 3,18 Z" />
-              <!-- тень: синий с чёрным -->
-              <path
-                  android:fillColor="#3F5191"
-                  android:pathData="M3,10.8 L3,10 Q3,8.5 4.5,8.5 L19.5,8.5 Q21,8.5 21,10 L21,10.8 Z" />
-          </vector>
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_files.xml')"
-          cat > 'app/src/main/res/drawable/ic_nav_files.xml' <<'FM_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="26dp"
-              android:height="26dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFF"
-                  android:pathData="M10,4H4c-1.1,0 -1.99,0.9 -1.99,2L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8c0,-1.1 -0.9,-2 -2,-2h-8l-2,-2z" />
-          </vector>
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_home.xml')"
-          cat > 'app/src/main/res/drawable/ic_nav_home.xml' <<'FM_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="26dp"
-              android:height="26dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFF"
-                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
-          </vector>
-          FM_EOF
-          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_settings.xml')"
-          cat > 'app/src/main/res/drawable/ic_nav_settings.xml' <<'FM_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="26dp"
-              android:height="26dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFF"
-                  android:pathData="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94c0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61L19.14,12.94zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6s3.6,1.62 3.6,3.6S13.98,15.6 12,15.6z" />
-          </vector>
-          FM_EOF
-          mkdir -p "$(dirname 'build.gradle.kts')"
-          cat > 'b
+          base64 -d > proj.tgz <<'FM_B64'
+          H4sIAIfSE2sC/+19a3Mjx3WoPvNXjJAbC5DAIQCSIJfcXQVLgru0+DLJXW1kb7FAYECOiFcwAy65Mqtk6Sa+KTtW7JtbcaXiOE5u
+          3Xy4H+5K1lprPav8C8i/4F9yzzn9mO6engGwL8kysRIxmH53nz59+jzdAz/0DzrdvvfSc/sU4FOemaFv+JjfmBg90/u5uenZl5zC
+          Sy/gMwjCWh+afOnP8+Me9GuNljc1sT/wW42piVa3Xmu5vX635/VD3wsmXL/h1aYmXnX9dmvCrZ+cTE28dPn51nxo2TkQuEdh8HXs
+          /2KxpO//YrFQLF/u/xfx6bUGB34ncN6ZcODjN7KZerft1jqNftdvuLVer+XXa6Hf7WRyzrHXD+DJycy7s24p42DqqdOstQJv4uwS
+          K/xJfvjOjxD+17H/Z8vm/p8uTV/u/xfx6fYPBPZ/+7hd6x8E1ybvtk9KhZn5tjO53PQhwevUuw2/c3Dt9u7K5PyEQA6DwKuwx7vX
+          GBIQKZ1uZ7df6wRAWh5720utWhBcC/sD7xJHfOM+gReGsLTB8yQBhu3/2WLR3P+z5dLl/n9x5/96rVM78NpeJ+SEQN/rdWH7dvtw
+          IvBX+Dnodg9aXjYnX7Rrx15nCcr1ay3lNQOmLap7q9sPZeIZEAoNr+d1GoBUTre9oNsaIHWR2oH1bsNzAVCz2+bLlcrq2t7mxt7W
+          9uZ3q0u7e9vVrc2d3NOOADvZ73bDrX73ba8eup1a23OuOZkVQIaso/3MhN+ptwYNL5tZADIok/tTRW3Q+annfQcYsv9L5eK0uf/L
+          hUv6/5tG/8OuECc8z44bI+jV6rQ7sJx3Umv3AIiQbGiLnYI5IbEH73YaR5B1emaCXja8Zm3QCpe6naZ/oOxRpdXVxtCqaRP7HVZ1
+          qSzfwbIeeKFsUbzml5glQB+QUDTfb/C9XnQLmQmZ2IFaov5RH/d9QAchFHJeu+a0/CDcbGYztX67PDN5PF/L5B384UG2yeM5+nky
+          X94rz2QizHMmn7wTqKhTa23UkGC6gdvRaK7erh15xjt63+uttGoH1InMZBA2rtVfe604l9EynhlNnrGBpbdqa7FXCw9hcnAJspmg
+          X59q1/zOFPRhamkdcq/BLARueBLGBslbJESze9rTMHLfa3m1wGzKD9b9jt88rXZq+y0PoYCRmGqeqSnn/NfnX55/fP7V+eOLH138
+          FCBqf3Awef7p+WcXP7v4MSR9nncufnzxHjx9ePET2VRl6w2HXv7u/JFz/jk9fHH+pYOZzj+Dh4v3obr3zh/i2/OPoPL3Ln6qNR0A
+          zxTIJg661/TfQEx54Y1TBKVshrqUNCGwd45qsP8OtPkIuoN+XZsjtlx04NBSw2EI4BaDhsx6dbcyubqxMrW2ulTd2Km+ioAnX25s
+          7sJr/d1ydau6sVzdWFqt7mTyKTWuQq677trqzq5Wnm+bYOpVvd5X3aNu2PI7e+1uY9DydIBMmA2OJDZ7uPPV4bMJWYJkANV9v+WH
+          pzDn360d1+6w5t071e2dVSAEinPG/h+jEB77EXESkQ0+4h0kTQgjZTN4ZarByh16LvS4DV1d4N+TOAJYv2Ch6JbKwCLJJVYQDo5q
+          tY6/cPIA8l4h5Pq1nf9yJ/PrHNA4ftMLQvek3Xoh5/+0yf+bKUzPXJ7/L+Jz9XVYZHH4XaNjz5H3/cwgbE7OZ16/PnG1zWHCgewA
+          8JwOuJY5DMPewtRUALuhXQsk4QAbYarWO5qCzTDF32Wus11+FfgGwSRwm9p+QOxEnr6A1MS1jKghyuCubuxWtzequxln6voTVrFd
+          rSzvVe9iPZW1vZ3dze3KzepT1Pfm9upu9VlWuF7ZgAqeZY3b1e/dru7s7q1u7OxW1tb2tipLb0CNO1Qlq1MhtCLii9dba7W692/A
+          +TToXcsg8yYTy9Kq7Xuta5nz/w0H5e/hyP1JPEvf+5sBQM2ad1Crn1Y5wbEDtzKg35KqDQGUIPGvxO8gPAUB1S6+dddrUIUPEqqN
+          bqWO/b5R6wvAYkOCt8eA6nViTZsrqMTvVHi+jDWjd9KDW6vX4F28rmW66ndCQOaTTaL/rsfOTOpD4gqxwi7LA8u+uiHXWKsElsU7
+          6PZP06sRudy1yu2NpVvV7VhlV6cSunt1SszVuPO3C5RjtYF361FnkWg3e6b7fqfRvb/TbYarnd4gxGs9jLLxNuBlYA/4D7wIXqmD
+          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
+          /fx/TJ2OzACQAQA=
+          FM_B64
+          gzip -t proj.tgz
+          tar -xzf proj.tgz -C proj
+          echo "Файлов: $(find proj -type f | wc -l)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FileManager-apk
+          path: proj/app/build/outputs/apk/debug/*.apk
