@@ -1,4 +1,4 @@
-name: Build File Manager APK (Git + 7Z + GZ + XZ)
+name: Build APK
 
 on:
   push:
@@ -34,7 +34,7 @@ jobs:
 
               defaultConfig {
                   applicationId = "com.example.filemanager"
-                  minSdk = 24
+                  minSdk = 26
                   targetSdk = 34
                   versionCode = 1
                   versionName = "1.0"
@@ -63,6 +63,15 @@ jobs:
                   }
               }
 
+              packaging {
+                  resources {
+                      excludes += setOf(
+                          "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES",
+                          "META-INF/INDEX.LIST", "META-INF/versions/**", "META-INF/*.kotlin_module"
+                      )
+                  }
+              }
+
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
@@ -70,10 +79,8 @@ jobs:
           }
 
           dependencies {
-              implementation("org.eclipse.jgit:org.eclipse.jgit:6.10.0.202406032230-r")
-              implementation("org.slf4j:slf4j-nop:2.0.13")
-              implementation("org.apache.commons:commons-compress:1.27.1")
-              implementation("org.tukaani:xz:1.10")
+              implementation("org.apache.commons:commons-compress:1.26.2")
+              implementation("org.tukaani:xz:1.9")
           }
           FM_EOF
           mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
@@ -81,11 +88,11 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-                  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
               <application
                   android:allowBackup="true"
@@ -336,6 +343,222 @@ jobs:
 
           }  // extern "C"
           FM_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/ArchiveUtil.java')"
+          cat > 'app/src/main/java/com/example/filemanager/ArchiveUtil.java' <<'FM_EOF'
+          package com.example.filemanager;
+
+          import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
+          import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+          import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+          import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+          import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
+          import org.apache.commons.compress.compressors.xz.XZCompressorInputStream;
+
+          import java.io.BufferedInputStream;
+          import java.io.ByteArrayInputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.Enumeration;
+          import java.util.List;
+          import java.util.zip.GZIPInputStream;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipFile;
+
+          /** Чтение и распаковка архивов: zip, 7z, tar, tar.gz, tar.xz, tar.bz2, gz, xz, bz2. */
+          public final class ArchiveUtil {
+
+              private static final String[] TAR_SUFFIXES = {
+                      ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar"};
+              private static final String[] OTHER_SUFFIXES = {
+                      ".zip", ".jar", ".7z", ".gz", ".xz", ".bz2"};
+
+              private ArchiveUtil() {}
+
+              public static boolean isArchive(String name) {
+                  String n = name.toLowerCase();
+                  for (String s : TAR_SUFFIXES) if (n.endsWith(s)) return true;
+                  for (String s : OTHER_SUFFIXES) if (n.endsWith(s)) return true;
+                  return false;
+              }
+
+              /** Имя без расширения архива: "data.tar.gz" -> "data", "a.txt.gz" -> "a.txt". */
+              public static String baseName(String name) {
+                  String n = name.toLowerCase();
+                  for (String s : TAR_SUFFIXES) {
+                      if (n.endsWith(s) && name.length() > s.length()) {
+                          return name.substring(0, name.length() - s.length());
+                      }
+                  }
+                  for (String s : OTHER_SUFFIXES) {
+                      if (n.endsWith(s) && name.length() > s.length()) {
+                          return name.substring(0, name.length() - s.length());
+                      }
+                  }
+                  return name + "_out";
+              }
+
+              private static boolean isTar(String n) {
+                  for (String s : TAR_SUFFIXES) if (n.endsWith(s)) return true;
+                  return false;
+              }
+
+              /** Список имён файлов внутри архива. */
+              public static List<String> list(File f) throws IOException {
+                  List<String> names = new ArrayList<>();
+                  process(f, null, names);
+                  return names;
+              }
+
+              /** Распаковать архив в папку dest. */
+              public static void extract(File f, File dest) throws IOException {
+                  if (!dest.exists() && !dest.mkdirs()) throw new IOException("Не удалось создать папку");
+                  process(f, dest, null);
+              }
+
+              /** Распаковать zip, отбросив верхнюю папку (так устроены архивы GitHub/GitLab). */
+              public static void extractZipStripTop(File f, File dest) throws IOException {
+                  if (!dest.exists() && !dest.mkdirs()) throw new IOException("Не удалось создать папку");
+                  try (ZipFile zf = new ZipFile(f)) {
+                      Enumeration<? extends ZipEntry> en = zf.entries();
+                      while (en.hasMoreElements()) {
+                          ZipEntry e = en.nextElement();
+                          String name = e.getName();
+                          int i = name.indexOf('/');
+                          if (i < 0) continue;
+                          String rel = name.substring(i + 1);
+                          if (rel.isEmpty()) continue;
+                          if (e.isDirectory()) {
+                              writeEntry(dest, rel, true, null);
+                          } else {
+                              try (InputStream in = zf.getInputStream(e)) {
+                                  writeEntry(dest, rel, false, in);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private static void process(File f, File dest, List<String> names) throws IOException {
+                  String n = f.getName().toLowerCase();
+                  if (n.endsWith(".zip") || n.endsWith(".jar")) {
+                      doZip(f, dest, names);
+                  } else if (n.endsWith(".7z")) {
+                      do7z(f, dest, names);
+                  } else if (isTar(n)) {
+                      doTar(f, n, dest, names);
+                  } else {
+                      doSingle(f, n, dest, names);
+                  }
+              }
+
+              private static void doZip(File f, File dest, List<String> names) throws IOException {
+                  try (ZipFile zf = new ZipFile(f)) {
+                      Enumeration<? extends ZipEntry> en = zf.entries();
+                      while (en.hasMoreElements()) {
+                          ZipEntry e = en.nextElement();
+                          if (names != null) {
+                              names.add(e.getName());
+                          } else if (e.isDirectory()) {
+                              writeEntry(dest, e.getName(), true, null);
+                          } else {
+                              try (InputStream in = zf.getInputStream(e)) {
+                                  writeEntry(dest, e.getName(), false, in);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private static void do7z(File f, File dest, List<String> names) throws IOException {
+                  try (SevenZFile sz = new SevenZFile(f)) {
+                      SevenZArchiveEntry e;
+                      while ((e = sz.getNextEntry()) != null) {
+                          if (names != null) {
+                              names.add(e.getName());
+                          } else if (e.isDirectory()) {
+                              writeEntry(dest, e.getName(), true, null);
+                          } else if (!e.hasStream()) {
+                              writeEntry(dest, e.getName(), false, new ByteArrayInputStream(new byte[0]));
+                          } else {
+                              try (InputStream in = sz.getInputStream(e)) {
+                                  writeEntry(dest, e.getName(), false, in);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private static InputStream openDecompressed(File f, String n) throws IOException {
+                  InputStream raw = new BufferedInputStream(new FileInputStream(f), 65536);
+                  try {
+                      if (n.endsWith(".gz") || n.endsWith(".tgz")) return new GZIPInputStream(raw, 65536);
+                      if (n.endsWith(".xz") || n.endsWith(".txz")) return new XZCompressorInputStream(raw);
+                      if (n.endsWith(".bz2") || n.endsWith(".tbz2")) return new BZip2CompressorInputStream(raw);
+                  } catch (IOException | RuntimeException e) {
+                      raw.close();
+                      throw e;
+                  }
+                  return raw; // обычный .tar
+              }
+
+              @SuppressWarnings("deprecation")
+              private static void doTar(File f, String n, File dest, List<String> names)
+                      throws IOException {
+                  try (InputStream base = openDecompressed(f, n);
+                       TarArchiveInputStream tin = new TarArchiveInputStream(base)) {
+                      TarArchiveEntry e;
+                      while ((e = tin.getNextTarEntry()) != null) {
+                          if (names != null) {
+                              names.add(e.getName());
+                          } else if (e.isDirectory()) {
+                              writeEntry(dest, e.getName(), true, null);
+                          } else if (e.isFile()) {
+                              writeEntry(dest, e.getName(), false, tin);
+                          }
+                      }
+                  }
+              }
+
+              /** Одиночный сжатый файл: .gz, .xz, .bz2 */
+              private static void doSingle(File f, String n, File dest, List<String> names)
+                      throws IOException {
+                  String out = baseName(f.getName());
+                  if (names != null) {
+                      names.add(out);
+                      return;
+                  }
+                  try (InputStream in = openDecompressed(f, n)) {
+                      writeEntry(dest, out, false, in);
+                  }
+              }
+
+              /** Записывает запись архива, защищаясь от выхода за пределы папки ("../"). */
+              private static void writeEntry(File dest, String name, boolean dir, InputStream in)
+                      throws IOException {
+                  File out = new File(dest, name);
+                  String root = dest.getCanonicalPath() + File.separator;
+                  String path = out.getCanonicalPath();
+                  if (!(path + File.separator).startsWith(root)) return; // небезопасный путь
+                  if (dir) {
+                      out.mkdirs();
+                      return;
+                  }
+                  File parent = out.getParentFile();
+                  if (parent != null) parent.mkdirs();
+                  try (OutputStream os = new FileOutputStream(out)) {
+                      byte[] buf = new byte[65536];
+                      int r;
+                      while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
+                  }
+              }
+          }
+          FM_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/FmProvider.java')"
           cat > 'app/src/main/java/com/example/filemanager/FmProvider.java' <<'FM_EOF'
           package com.example.filemanager;
@@ -426,254 +649,218 @@ jobs:
               }
           }
           FM_EOF
-
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/ArchiveUtils.java')"
-          cat > 'app/src/main/java/com/example/filemanager/ArchiveUtils.java' <<'FM_EOF'
+          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/GitRepo.java')"
+          cat > 'app/src/main/java/com/example/filemanager/GitRepo.java' <<'FM_EOF'
           package com.example.filemanager;
 
-          import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
-          import org.apache.commons.compress.archivers.sevenz.SevenZFile;
-          import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
-          import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
-          import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
-          import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
-          import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
-          import org.apache.commons.compress.compressors.xz.XZCompressorInputStream;
-
-          import java.io.BufferedInputStream;
           import java.io.File;
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
-          import java.io.InputStream;
           import java.io.IOException;
-          import java.nio.file.Files;
-          import java.util.Locale;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.MalformedURLException;
+          import java.net.URL;
+          import java.util.ArrayList;
+          import java.util.List;
 
-          /** Extracts ZIP, 7Z, TAR, GZ, XZ, TAR.GZ and TAR.XZ archives. */
-          public final class ArchiveUtils {
-              private static final int BUFFER_SIZE = 64 * 1024;
-              private ArchiveUtils() {}
+          /**
+           * Ссылка на git-репозиторий и скачивание его содержимого как zip-архива
+           * (GitHub, GitLab, Codeberg/Gitea и похожие). История коммитов не скачивается.
+           */
+          public final class GitRepo {
 
-              public static boolean isArchiveName(String name) {
-                  String n = name.toLowerCase(Locale.ROOT);
-                  return n.endsWith(".zip") || n.endsWith(".7z") || n.endsWith(".tar")
-                          || n.endsWith(".gz") || n.endsWith(".xz") || n.endsWith(".tgz")
-                          || n.endsWith(".txz");
+              public interface Progress {
+                  void onBytes(long total);
+
+                  boolean cancelled();
               }
 
-              public static File defaultOutputDirectory(File archive) {
-                  String n = archive.getName();
-                  String lower = n.toLowerCase(Locale.ROOT);
-                  String base = n;
-                  String[] suffixes = {".tar.gz", ".tar.xz", ".tgz", ".txz", ".zip", ".7z", ".tar", ".gz", ".xz"};
-                  for (String suffix : suffixes) {
-                      if (lower.endsWith(suffix)) {
-                          base = n.substring(0, n.length() - suffix.length());
+              public final String host;
+              public final String owner;   // для GitLab — путь группы (может быть пустым)
+              public final String repo;
+              public final String branch;  // null = ветка по умолчанию
+              private final boolean gitlab;
+              private final boolean github;
+
+              private GitRepo(String host, String owner, String repo, String branch,
+                              boolean gitlab, boolean github) {
+                  this.host = host;
+                  this.owner = owner;
+                  this.repo = repo;
+                  this.branch = branch;
+                  this.gitlab = gitlab;
+                  this.github = github;
+              }
+
+              public String title() {
+                  return owner.isEmpty() ? repo : owner + "/" + repo;
+              }
+
+              private static String join(List<String> parts) {
+                  StringBuilder sb = new StringBuilder();
+                  for (String p : parts) {
+                      if (sb.length() > 0) sb.append('/');
+                      sb.append(p);
+                  }
+                  return sb.toString();
+              }
+
+              /** Разбирает ссылку; null, если это не похоже на репозиторий. */
+              public static GitRepo parse(String raw) {
+                  if (raw == null) return null;
+                  String s = raw.trim();
+                  if (s.isEmpty() || s.contains(" ")) return null;
+
+                  if (s.startsWith("git@")) {
+                      int c = s.indexOf(':');
+                      if (c < 0) return null;
+                      s = "https://" + s.substring(4, c) + "/" + s.substring(c + 1);
+                  } else if (s.startsWith("ssh://git@")) {
+                      s = "https://" + s.substring("ssh://git@".length());
+                  } else if (!s.contains("://")) {
+                      s = "https://" + s;
+                  }
+
+                  URL u;
+                  try {
+                      u = new URL(s);
+                  } catch (MalformedURLException e) {
+                      return null;
+                  }
+                  String host = u.getHost();
+                  if (host == null || host.isEmpty() || !host.contains(".")) return null;
+                  host = host.toLowerCase();
+
+                  List<String> seg = new ArrayList<>();
+                  for (String x : u.getPath().split("/")) {
+                      if (!x.isEmpty()) seg.add(x);
+                  }
+                  if (seg.size() < 2) return null;
+
+                  boolean gl = host.contains("gitlab");
+                  boolean gh = host.equals("github.com") || host.equals("www.github.com");
+
+                  int end = seg.size();
+                  String branch = null;
+                  for (int i = 2; i < seg.size(); i++) {
+                      String x = seg.get(i);
+                      if (x.equals("tree") || x.equals("-")) {
+                          end = i;
+                          int b = i;
+                          if (x.equals("-") && i + 1 < seg.size() && seg.get(i + 1).equals("tree")) b = i + 1;
+                          if (seg.get(b).equals("tree") && b + 1 < seg.size()) {
+                              branch = join(seg.subList(b + 1, seg.size()));
+                          }
                           break;
                       }
                   }
-                  if (base.isEmpty()) base = "extracted";
-                  return new File(archive.getParentFile(), base);
-              }
 
-              public static void extract(File archive, File destination) throws IOException {
-                  if (!destination.exists() && !destination.mkdirs()) {
-                      throw new IOException("Не удалось создать папку назначения");
-                  }
-                  String n = archive.getName().toLowerCase(Locale.ROOT);
-                  if (n.endsWith(".7z")) extract7z(archive, destination);
-                  else if (n.endsWith(".zip")) extractZip(archive, destination);
-                  else if (n.endsWith(".tar.gz") || n.endsWith(".tgz")) {
-                      try (InputStream in = new GzipCompressorInputStream(
-                              new BufferedInputStream(new FileInputStream(archive)));
-                           TarArchiveInputStream tar = new TarArchiveInputStream(in)) {
-                          extractTar(tar, destination);
-                      }
-                  } else if (n.endsWith(".tar.xz") || n.endsWith(".txz")) {
-                      try (InputStream in = new XZCompressorInputStream(
-                              new BufferedInputStream(new FileInputStream(archive)));
-                           TarArchiveInputStream tar = new TarArchiveInputStream(in)) {
-                          extractTar(tar, destination);
-                      }
-                  } else if (n.endsWith(".tar")) {
-                      try (TarArchiveInputStream tar = new TarArchiveInputStream(
-                              new BufferedInputStream(new FileInputStream(archive)))) {
-                          extractTar(tar, destination);
-                      }
-                  } else if (n.endsWith(".gz")) {
-                      File out = new File(destination, stripSuffix(archive.getName(), ".gz"));
-                      try (InputStream in = new GzipCompressorInputStream(
-                              new BufferedInputStream(new FileInputStream(archive)))) {
-                          copyToFile(in, safeTarget(destination, out.getName()));
-                      }
-                  } else if (n.endsWith(".xz")) {
-                      File out = new File(destination, stripSuffix(archive.getName(), ".xz"));
-                      try (InputStream in = new XZCompressorInputStream(
-                              new BufferedInputStream(new FileInputStream(archive)))) {
-                          copyToFile(in, safeTarget(destination, out.getName()));
-                      }
+                  String owner;
+                  String repo;
+                  if (gl) {
+                      List<String> proj = seg.subList(0, end);
+                      repo = proj.get(proj.size() - 1);
+                      owner = join(proj.subList(0, proj.size() - 1));
                   } else {
-                      throw new IOException("Формат архива не поддерживается");
+                      owner = seg.get(0);
+                      repo = seg.get(1);
+                  }
+                  if (repo.endsWith(".git")) repo = repo.substring(0, repo.length() - 4);
+                  if (repo.isEmpty()) return null;
+                  return new GitRepo(gh ? "github.com" : host, owner, repo, branch, gl, gh);
+              }
+
+              String archiveUrl(boolean withToken) {
+                  String ref = branch != null ? branch : "HEAD";
+                  if (gitlab) {
+                      String path = owner.isEmpty() ? repo : owner + "/" + repo;
+                      return "https://" + host + "/" + path + "/-/archive/" + ref + "/"
+                              + repo + "-" + ref.replace('/', '-') + ".zip";
+                  }
+                  if (github && withToken) {
+                      return "https://api.github.com/repos/" + owner + "/" + repo + "/zipball"
+                              + (branch != null ? "/" + branch : "");
+                  }
+                  String refPath = (github && branch != null) ? "refs/heads/" + branch : ref;
+                  return "https://" + host + "/" + owner + "/" + repo + "/archive/" + refPath + ".zip";
+              }
+
+              private void addAuth(HttpURLConnection c, String token) {
+                  if (gitlab) {
+                      c.setRequestProperty("PRIVATE-TOKEN", token);
+                  } else if (github) {
+                      c.setRequestProperty("Authorization", "Bearer " + token);
+                  } else {
+                      c.setRequestProperty("Authorization", "token " + token);
                   }
               }
 
-              private static String stripSuffix(String name, String suffix) {
-                  return name.substring(0, name.length() - suffix.length());
-              }
+              /** Скачивает zip репозитория в файл out. Токен уходит только на первый хост. */
+              public static void fetch(GitRepo g, String token, File out, Progress p) throws IOException {
+                  boolean useToken = token != null && !token.trim().isEmpty();
+                  String url = g.archiveUrl(useToken);
+                  String startHost = new URL(url).getHost();
 
-              private static File safeTarget(File root, String entryName) throws IOException {
-                  File canonicalRoot = root.getCanonicalFile();
-                  File target = new File(root, entryName).getCanonicalFile();
-                  String prefix = canonicalRoot.getPath() + File.separator;
-                  if (!target.equals(canonicalRoot) && !target.getPath().startsWith(prefix)) {
-                      throw new IOException("Архив содержит небезопасный путь: " + entryName);
-                  }
-                  return target;
-              }
+                  for (int hop = 0; hop < 6; hop++) {
+                      if (!url.startsWith("https://")) throw new IOException("Небезопасное перенаправление");
+                      URL u = new URL(url);
+                      HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                      c.setInstanceFollowRedirects(false);
+                      c.setConnectTimeout(15000);
+                      c.setReadTimeout(30000);
+                      c.setRequestProperty("User-Agent", "FileManager-Android");
+                      if (useToken && u.getHost().equals(startHost)) g.addAuth(c, token.trim());
 
-              private static void prepareParent(File file) throws IOException {
-                  File parent = file.getParentFile();
-                  if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                      throw new IOException("Не удалось создать каталог: " + parent);
-                  }
-              }
+                      int code = c.getResponseCode();
+                      if (code >= 300 && code < 400) {
+                          String loc = c.getHeaderField("Location");
+                          c.disconnect();
+                          if (loc == null) throw new IOException("Пустое перенаправление");
+                          url = new URL(u, loc).toString();
+                          continue;
+                      }
+                      if (code == 404) {
+                          c.disconnect();
+                          throw new IOException("Репозиторий не найден. Если он приватный, "
+                                  + "добавь токен в настройках.");
+                      }
+                      if (code == 401 || code == 403) {
+                          c.disconnect();
+                          throw new IOException("Нет доступа (HTTP " + code + "). "
+                                  + "Проверь токен в настройках.");
+                      }
+                      if (code != 200) {
+                          c.disconnect();
+                          throw new IOException("Ошибка сервера: HTTP " + code);
+                      }
 
-              private static void copyToFile(InputStream in, File out) throws IOException {
-                  prepareParent(out);
-                  try (FileOutputStream fos = new FileOutputStream(out)) {
-                      byte[] buffer = new byte[BUFFER_SIZE];
-                      int count;
-                      while ((count = in.read(buffer)) != -1) fos.write(buffer, 0, count);
-                  }
-              }
+                      try (InputStream in = c.getInputStream();
+                           FileOutputStream fo = new FileOutputStream(out)) {
+                          byte[] buf = new byte[65536];
+                          long total = 0;
+                          int n;
+                          while ((n = in.read(buf)) != -1) {
+                              if (p != null && p.cancelled()) throw new IOException("Отменено");
+                              fo.write(buf, 0, n);
+                              total += n;
+                              if (p != null) p.onBytes(total);
+                          }
+                      } finally {
+                          c.disconnect();
+                      }
 
-              private static void extractZip(File archive, File destination) throws IOException {
-                  try (ZipArchiveInputStream zip = new ZipArchiveInputStream(
-                          new BufferedInputStream(new FileInputStream(archive)))) {
-                      ZipArchiveEntry entry;
-                      byte[] buffer = new byte[BUFFER_SIZE];
-                      while ((entry = zip.getNextZipEntry()) != null) {
-                          File out = safeTarget(destination, entry.getName());
-                          if (entry.isDirectory()) {
-                              if (!out.exists() && !out.mkdirs()) throw new IOException("Не удалось создать папку");
-                          } else {
-                              prepareParent(out);
-                              try (FileOutputStream fos = new FileOutputStream(out)) {
-                                  int count;
-                                  while ((count = zip.read(buffer)) != -1) fos.write(buffer, 0, count);
-                              }
+                      try (FileInputStream chk = new FileInputStream(out)) {
+                          if (chk.read() != 'P' || chk.read() != 'K') {
+                              throw new IOException("Сервер вернул не архив. Проверь ссылку.");
                           }
                       }
+                      return;
                   }
-              }
-
-              private static void extractTar(TarArchiveInputStream tar, File destination) throws IOException {
-                  TarArchiveEntry entry;
-                  byte[] buffer = new byte[BUFFER_SIZE];
-                  while ((entry = tar.getNextTarEntry()) != null) {
-                      if (entry.isSymbolicLink() || entry.isLink()) continue;
-                      File out = safeTarget(destination, entry.getName());
-                      if (entry.isDirectory()) {
-                          if (!out.exists() && !out.mkdirs()) throw new IOException("Не удалось создать папку");
-                      } else if (entry.isFile()) {
-                          prepareParent(out);
-                          try (FileOutputStream fos = new FileOutputStream(out)) {
-                              int count;
-                              while ((count = tar.read(buffer)) != -1) fos.write(buffer, 0, count);
-                          }
-                      }
-                  }
-              }
-
-              private static void extract7z(File archive, File destination) throws IOException {
-                  try (SevenZFile seven = SevenZFile.builder().setFile(archive).get()) {
-                      SevenZArchiveEntry entry;
-                      byte[] buffer = new byte[BUFFER_SIZE];
-                      while ((entry = seven.getNextEntry()) != null) {
-                          File out = safeTarget(destination, entry.getName());
-                          if (entry.isDirectory()) {
-                              if (!out.exists() && !out.mkdirs()) throw new IOException("Не удалось создать папку");
-                          } else {
-                              prepareParent(out);
-                              try (FileOutputStream fos = new FileOutputStream(out)) {
-                                  int count;
-                                  while ((count = seven.read(buffer)) != -1) fos.write(buffer, 0, count);
-                              }
-                          }
-                      }
-                  }
+                  throw new IOException("Слишком много перенаправлений");
               }
           }
           FM_EOF
-
-          mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/GitManager.java')"
-          cat > 'app/src/main/java/com/example/filemanager/GitManager.java' <<'FM_EOF'
-          package com.example.filemanager;
-
-          import org.eclipse.jgit.api.Git;
-          import org.eclipse.jgit.api.errors.GitAPIException;
-
-          import java.io.File;
-          import java.io.IOException;
-          import java.net.URI;
-
-          /** HTTPS Git clone support backed by the embedded JGit library. */
-          public final class GitManager {
-              private GitManager() {}
-
-              public static File suggestedDirectory(String url, File parent) {
-                  String path;
-                  try {
-                      URI uri = URI.create(url.trim());
-                      path = uri.getPath();
-                  } catch (Exception e) {
-                      path = url.trim();
-                  }
-                  if (path == null || path.isEmpty()) path = "repository";
-                  int slash = path.lastIndexOf('/');
-                  String name = slash >= 0 ? path.substring(slash + 1) : path;
-                  if (name.endsWith(".git")) name = name.substring(0, name.length() - 4);
-                  name = name.replaceAll("[^A-Za-z0-9._-]", "_");
-                  if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "repository";
-                  return new File(parent, name);
-              }
-
-              public static void cloneRepository(String url, File destination)
-                      throws GitAPIException, IOException {
-                  String value = url == null ? "" : url.trim();
-                  if (!(value.startsWith("https://") || value.startsWith("http://")
-                          || value.startsWith("ssh://") || value.matches("[^/@:]+@[^:]+:.+"))) {
-                      throw new IOException("Укажи корректную HTTPS, SSH или SCP Git-ссылку");
-                  }
-                  if (destination.exists() && destination.list() != null
-                          && destination.list().length > 0) {
-                      throw new IOException("Папка назначения уже существует и не пуста");
-                  }
-                  File parent = destination.getParentFile();
-                  if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                      throw new IOException("Не удалось создать папку назначения");
-                  }
-                  try (Git ignored = Git.cloneRepository()
-                          .setURI(value)
-                          .setDirectory(destination)
-                          .setCloneAllBranches(true)
-                          .call()) {
-                      // Repository is cloned and closed by try-with-resources.
-                  } catch (GitAPIException e) {
-                      deleteTree(destination);
-                      throw e;
-                  }
-              }
-
-              private static void deleteTree(File file) {
-                  if (file == null || !file.exists()) return;
-                  File[] children = file.listFiles();
-                  if (children != null) for (File child : children) deleteTree(child);
-                  file.delete();
-              }
-          }
-          FM_EOF
-
           mkdir -p "$(dirname 'app/src/main/java/com/example/filemanager/MainActivity.java')"
           cat > 'app/src/main/java/com/example/filemanager/MainActivity.java' <<'FM_EOF'
           package com.example.filemanager;
@@ -681,14 +868,18 @@ jobs:
           import android.Manifest;
           import android.app.Activity;
           import android.app.AlertDialog;
+          import android.content.SharedPreferences;
+          import android.content.res.ColorStateList;
           import android.content.Intent;
           import android.graphics.Color;
           import android.graphics.drawable.ColorDrawable;
           import android.graphics.drawable.GradientDrawable;
+          import android.graphics.Typeface;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Environment;
           import android.provider.Settings;
+          import android.text.InputType;
           import android.text.format.Formatter;
           import android.util.TypedValue;
           import android.view.Gravity;
@@ -698,8 +889,13 @@ jobs:
           import android.widget.ArrayAdapter;
           import android.widget.Button;
           import android.widget.EditText;
+          import android.widget.FrameLayout;
           import android.widget.LinearLayout;
           import android.widget.ListView;
+          import android.widget.PopupMenu;
+          import android.widget.ProgressBar;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
           import android.widget.TextView;
           import android.widget.Toast;
 
@@ -746,9 +942,10 @@ jobs:
                   super.onCreate(savedInstanceState);
 
                   getWindow().setStatusBarColor(BG);
-                  getWindow().setNavigationBarColor(BG);
+                  getWindow().setNavigationBarColor(BAR);
                   getWindow().setBackgroundDrawable(new ColorDrawable(BG));
 
+                  prefs = getSharedPreferences("fm", MODE_PRIVATE);
                   root = Environment.getExternalStorageDirectory().getAbsolutePath();
                   current = root;
                   buildUi();
@@ -786,29 +983,14 @@ jobs:
                   rootLayout.setBackgroundColor(BG);
                   rootLayout.setFitsSystemWindows(true);
 
+                  LinearLayout filesPage = new LinearLayout(this);
+                  filesPage.setOrientation(LinearLayout.VERTICAL);
+
                   pathView = new TextView(this);
                   pathView.setTextSize(16);
                   pathView.setTextColor(Color.parseColor("#E8E8E8"));
                   pathView.setPadding(dp(16), dp(14), dp(16), dp(8));
-                  LinearLayout header = new LinearLayout(this);
-                  header.setOrientation(LinearLayout.HORIZONTAL);
-                  header.setGravity(Gravity.CENTER_VERTICAL);
-                  TextView filesMenu = new TextView(this);
-                  filesMenu.setText("☰");
-                  filesMenu.setTextSize(25);
-                  filesMenu.setTextColor(Color.WHITE);
-                  filesMenu.setGravity(Gravity.CENTER);
-                  filesMenu.setOnClickListener(v -> showAppMenu());
-                  header.addView(filesMenu, new LinearLayout.LayoutParams(dp(48), dp(48)));
-                  header.addView(pathView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                  TextView moreMenu = new TextView(this);
-                  moreMenu.setText("⋮");
-                  moreMenu.setTextSize(26);
-                  moreMenu.setTextColor(Color.WHITE);
-                  moreMenu.setGravity(Gravity.CENTER);
-                  moreMenu.setOnClickListener(v -> showAppMenu());
-                  header.addView(moreMenu, new LinearLayout.LayoutParams(dp(44), dp(48)));
-                  rootLayout.addView(header);
+                  filesPage.addView(pathView);
 
                   LinearLayout bar = new LinearLayout(this);
                   bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -824,7 +1006,7 @@ jobs:
                   circle.setShape(GradientDrawable.OVAL);
                   circle.setColor(ACCENT);
                   plus.setBackground(circle);
-                  plus.setOnClickListener(v -> showCreateMenu());
+                  plus.setOnClickListener(v -> showCreateMenu(v));
                   LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(48), dp(48));
                   plp.setMargins(dp(6), dp(3), dp(6), dp(3));
                   plus.setLayoutParams(plp);
@@ -833,7 +1015,7 @@ jobs:
                   pasteBtn.setEnabled(false);
                   pasteBtn.setAlpha(0.5f);
                   bar.addView(pasteBtn);
-                  rootLayout.addView(bar);
+                  filesPage.addView(bar);
 
                   ListView list = new ListView(this);
                   adapter = new ArrayAdapter<Item>(this, 0, items) {
@@ -884,165 +1066,384 @@ jobs:
                       showMenu(items.get(pos));
                       return true;
                   });
-                  rootLayout.addView(list, new LinearLayout.LayoutParams(
+                  filesPage.addView(list, new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-                  // Нижняя панель приложения; системная навигация Android остаётся видимой.
-                  LinearLayout bottom = new LinearLayout(this);
-                  bottom.setOrientation(LinearLayout.HORIZONTAL);
-                  bottom.setGravity(Gravity.CENTER);
-                  bottom.setBackgroundColor(Color.parseColor("#303030"));
-                  bottom.addView(bottomButton("‹", v -> goBackInside()), new LinearLayout.LayoutParams(0, dp(52), 1f));
-                  bottom.addView(bottomButton("Файлы", v -> refresh()), new LinearLayout.LayoutParams(0, dp(52), 1f));
-                  bottom.addView(bottomButton("+", v -> showCreateMenu()), new LinearLayout.LayoutParams(0, dp(52), 1f));
-                  bottom.addView(bottomButton("Git", v -> showGitMenu()), new LinearLayout.LayoutParams(0, dp(52), 1f));
-                  bottom.addView(bottomButton("⚙", v -> showSettings()), new LinearLayout.LayoutParams(0, dp(52), 1f));
-                  rootLayout.addView(bottom);
+                  filesPageView = filesPage;
+                  homePage = buildHomePage();
+                  settingsPage = buildSettingsPage();
+                  gitPage = buildGitPage();
+                  FrameLayout content = new FrameLayout(this);
+                  content.addView(homePage);
+                  content.addView(filesPageView);
+                  content.addView(settingsPage);
+                  content.addView(gitPage);
+                  rootLayout.addView(content, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                  navBar = buildNavBar();
+                  rootLayout.addView(navBar);
 
                   setContentView(rootLayout);
+                  showPage(PAGE_HOME);
               }
 
+              // ---------- Страницы и нижняя панель ----------
 
-              private TextView bottomButton(String label, View.OnClickListener click) {
-                  TextView b = new TextView(this);
-                  b.setText(label);
-                  b.setTextSize(16);
+              private static final int BAR = Color.parseColor("#222222");
+              private static final int TEXT = Color.parseColor("#E8E8E8");
+              private static final int NAV_ON = Color.parseColor("#96A8E8");
+              private static final int NAV_OFF = Color.parseColor("#8A8A8A");
+              private static final int PAGE_HOME = 0;
+              private static final int PAGE_FILES = 1;
+              private static final int PAGE_SETTINGS = 2;
+              private static final int PAGE_GIT = 3;
+
+              private SharedPreferences prefs;
+              private View homePage;
+              private View filesPageView;
+              private View settingsPage;
+              private View gitPage;
+              private View navBar;
+              private EditText gitInput;
+              private TextView gitStatus;
+              private final TextView[] navItems = new TextView[3];
+              private TextView homeStatus;
+              private EditText setGitDir;
+              private EditText setToken;
+              private Switch setHidden;
+              private int page = PAGE_HOME;
+
+              private AlertDialog busy;
+              private TextView busyText;
+              private volatile boolean cancelled;
+
+              private View buildNavBar() {
+                  LinearLayout nav = new LinearLayout(this);
+                  nav.setOrientation(LinearLayout.HORIZONTAL);
+                  nav.setBackgroundColor(BAR);
+                  String[] labels = {"Дом", "Файлы", "Настройки"};
+                  int[] icons = {R.drawable.ic_nav_home, R.drawable.ic_nav_files,
+                          R.drawable.ic_nav_settings};
+                  for (int i = 0; i < 3; i++) {
+                      final int target = i;
+                      TextView t = new TextView(this);
+                      t.setText(labels[i]);
+                      t.setTextSize(11);
+                      t.setGravity(Gravity.CENTER);
+                      t.setCompoundDrawablesWithIntrinsicBounds(0, icons[i], 0, 0);
+                      t.setCompoundDrawablePadding(dp(2));
+                      t.setPadding(0, dp(8), 0, dp(8));
+                      t.setOnClickListener(v -> showPage(target));
+                      nav.addView(t, new LinearLayout.LayoutParams(0, dp(62), 1f));
+                      navItems[i] = t;
+                  }
+                  return nav;
+              }
+
+              private void showPage(int p) {
+                  page = p;
+                  homePage.setVisibility(p == PAGE_HOME ? View.VISIBLE : View.GONE);
+                  filesPageView.setVisibility(p == PAGE_FILES ? View.VISIBLE : View.GONE);
+                  settingsPage.setVisibility(p == PAGE_SETTINGS ? View.VISIBLE : View.GONE);
+                  gitPage.setVisibility(p == PAGE_GIT ? View.VISIBLE : View.GONE);
+                  navBar.setVisibility(p == PAGE_GIT ? View.GONE : View.VISIBLE); // git — на весь экран
+                  for (int i = 0; i < 3; i++) {
+                      int c = i == p ? NAV_ON : NAV_OFF;
+                      navItems[i].setTextColor(c);
+                      navItems[i].setCompoundDrawableTintList(ColorStateList.valueOf(c));
+                  }
+                  if (p == PAGE_FILES) refresh();
+                  else if (p == PAGE_HOME) updateHomeStatus();
+                  else if (p == PAGE_GIT) {
+                      gitInput.setText(prefs.getString("git_url", ""));
+                      updateHomeStatus();
+                  } else loadSettings();
+              }
+
+              /** Плитка: прямоугольная, острые углы, без тени. */
+              private Button tile(String text, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextSize(19);
+                  b.setTypeface(Typeface.DEFAULT_BOLD);
                   b.setTextColor(Color.WHITE);
-                  b.setGravity(Gravity.CENTER);
-                  b.setOnClickListener(click);
+                  b.setBackgroundColor(ACCENT);
+                  b.setStateListAnimator(null);
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(120), 1f);
+                  lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+                  b.setLayoutParams(lp);
                   return b;
               }
 
-              private void goBackInside() {
-                  if (!current.equals(root) && !current.equals("/")) goUp();
-                  else toast("Вы уже в начальной папке");
+              private Button bigButton(String text, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextSize(17);
+                  b.setTextColor(Color.WHITE);
+                  b.setBackgroundColor(ACCENT);
+                  b.setStateListAnimator(null);
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+                  lp.setMargins(0, dp(8), 0, dp(8));
+                  b.setLayoutParams(lp);
+                  return b;
               }
 
-              private void showAppMenu() {
-                  String[] actions = {"Файлы", "Подключение Git", "Скачать Git", "Настройки"};
-                  new AlertDialog.Builder(this).setItems(actions, (d, which) -> {
-                      if (which == 0) refresh();
-                      else if (which == 1) showGitConnect();
-                      else if (which == 2) downloadGitInfo();
-                      else showSettings();
-                  }).show();
+              private TextView label(String text, int sp, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(sp);
+                  t.setTextColor(TEXT);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  return t;
               }
 
-              private void showGitMenu() {
-                  String[] actions = {"Подключение Git", "Скачать Git"};
-                  new AlertDialog.Builder(this).setTitle("Git").setItems(actions, (d, which) -> {
-                      if (which == 0) showGitConnect();
-                      else downloadGitInfo();
-                  }).show();
+              private View buildHomePage() {
+                  LinearLayout p = new LinearLayout(this);
+                  p.setOrientation(LinearLayout.VERTICAL);
+                  p.setGravity(Gravity.CENTER);
+                  p.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+                  TextView title = label("Дом", 30, true);
+                  title.setGravity(Gravity.CENTER);
+                  p.addView(title);
+
+                  homeStatus = new TextView(this);
+                  homeStatus.setTextSize(14);
+                  homeStatus.setTextColor(Color.parseColor("#A0A0A0"));
+                  homeStatus.setGravity(Gravity.CENTER);
+                  homeStatus.setPadding(0, dp(8), 0, dp(24));
+                  p.addView(homeStatus);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.addView(tile("Git", v -> showPage(PAGE_GIT)));
+                  p.addView(row);
+                  return p;
               }
 
-              private void showGitConnect() {
-                  EditText input = new EditText(this);
-                  input.setSingleLine(true);
-                  input.setHint("https://host/user/repository.git");
-                  new AlertDialog.Builder(this)
-                          .setTitle("Подключение Git")
-                          .setMessage("Введи URL репозитория. Он будет клонирован в текущую папку.")
-                          .setView(input)
-                          .setNegativeButton("Отмена", null)
-                          .setPositiveButton("Клонировать", (d, w) -> {
-                              String url = input.getText().toString().trim();
-                              if (url.isEmpty()) {
-                                  toast("Ссылка не введена");
-                                  return;
-                              }
-                              File destination = GitManager.suggestedDirectory(url, new File(current));
-                              if (destination.exists() && destination.list() != null
-                                      && destination.list().length > 0) {
-                                  toast("Папка назначения уже существует и не пуста");
-                                  return;
-                              }
-                              toast("Клонирую репозиторий…");
-                              new Thread(() -> {
-                                  String result;
-                                  try {
-                                      GitManager.cloneRepository(url, destination);
-                                      result = "Репозиторий клонирован: " + destination.getName();
-                                  } catch (Exception e) {
-                                      result = "Ошибка Git: " + e.getMessage();
-                                  }
-                                  final String message = result;
-                                  runOnUiThread(() -> {
-                                      toast(message);
-                                      refresh();
-                                  });
-                              }).start();
-                          }).show();
+              private View buildGitPage() {
+                  LinearLayout p = new LinearLayout(this);
+                  p.setOrientation(LinearLayout.VERTICAL);
+                  p.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+                  LinearLayout head = new LinearLayout(this);
+                  head.setOrientation(LinearLayout.HORIZONTAL);
+                  head.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView back = label("←", 28, true);
+                  back.setPadding(dp(8), dp(4), dp(24), dp(4));
+                  back.setOnClickListener(v -> showPage(PAGE_HOME));
+                  head.addView(back);
+                  head.addView(label("Git", 26, true));
+                  p.addView(head);
+
+                  TextView hint = label("Ссылка на репозиторий", 14, false);
+                  hint.setTextColor(Color.parseColor("#A0A0A0"));
+                  hint.setPadding(0, dp(24), 0, 0);
+                  p.addView(hint);
+
+                  gitInput = new EditText(this);
+                  gitInput.setSingleLine(true);
+                  gitInput.setTextColor(TEXT);
+                  gitInput.setHint("https://github.com/пользователь/репозиторий");
+                  gitInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  p.addView(gitInput);
+
+                  gitStatus = new TextView(this);
+                  gitStatus.setTextSize(14);
+                  gitStatus.setTextColor(Color.parseColor("#A0A0A0"));
+                  gitStatus.setPadding(0, dp(8), 0, dp(16));
+                  p.addView(gitStatus);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.addView(tile("Подключить", v -> saveGitLink()));
+                  row.addView(tile("Скачать git", v -> {
+                      if (saveGitLink()) downloadGit();
+                  }));
+                  p.addView(row);
+                  return p;
               }
 
-              private void downloadGitInfo() {
-                  // JGit is packaged inside the APK as a pure-Java Git implementation.
-                  // This action verifies that the embedded Git engine is present.
-                  try {
-                      Class.forName("org.eclipse.jgit.api.Git");
-                      new AlertDialog.Builder(this)
-                              .setTitle("Git готов")
-                              .setMessage("Git уже встроен в приложение (JGit). Отдельный исполняемый файл скачивать не требуется. Используй «Подключение Git», чтобы клонировать репозиторий.")
-                              .setPositiveButton("OK", null).show();
-                  } catch (ClassNotFoundException e) {
-                      toast("Git-компонент не найден в APK");
+              /** Сохраняет ссылку из поля; false, если ссылка не подходит. */
+              private boolean saveGitLink() {
+                  String s = gitInput.getText().toString().trim();
+                  GitRepo g = GitRepo.parse(s);
+                  if (g == null) {
+                      toast("Вставь ссылку на репозиторий");
+                      return false;
                   }
+                  prefs.edit().putString("git_url", s).apply();
+                  updateHomeStatus();
+                  toast("Подключено: " + g.title());
+                  return true;
               }
 
-              private void askExtract(File archive) {
-                  File output = ArchiveUtils.defaultOutputDirectory(archive);
-                  EditText input = new EditText(this);
-                  input.setSingleLine(true);
-                  input.setText(output.getName());
+              private void updateHomeStatus() {
+                  GitRepo g = GitRepo.parse(prefs.getString("git_url", ""));
+                  String text = g == null ? "git не подключён"
+                          : "Подключён: " + g.title() + (g.branch != null ? " (" + g.branch + ")" : "");
+                  homeStatus.setText(text);
+                  if (gitStatus != null) gitStatus.setText(text);
+              }
+
+              private View buildSettingsPage() {
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout p = new LinearLayout(this);
+                  p.setOrientation(LinearLayout.VERTICAL);
+                  p.setPadding(dp(20), dp(20), dp(20), dp(20));
+                  sv.addView(p);
+
+                  p.addView(label("Настройки", 26, true));
+
+                  TextView l1 = label("Папка для скачанных git-репозиториев", 14, false);
+                  l1.setPadding(0, dp(20), 0, 0);
+                  p.addView(l1);
+                  setGitDir = new EditText(this);
+                  setGitDir.setSingleLine(true);
+                  setGitDir.setTextColor(TEXT);
+                  p.addView(setGitDir);
+
+                  TextView l2 = label("Токен доступа (только для приватных репозиториев)", 14, false);
+                  l2.setPadding(0, dp(20), 0, 0);
+                  p.addView(l2);
+                  setToken = new EditText(this);
+                  setToken.setSingleLine(true);
+                  setToken.setTextColor(TEXT);
+                  setToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  p.addView(setToken);
+
+                  setHidden = new Switch(this);
+                  setHidden.setText("Показывать скрытые файлы");
+                  setHidden.setTextColor(TEXT);
+                  setHidden.setPadding(0, dp(20), 0, dp(20));
+                  p.addView(setHidden);
+
+                  p.addView(bigButton("Сохранить", v -> saveSettings()));
+                  return sv;
+              }
+
+              private void loadSettings() {
+                  setGitDir.setText(prefs.getString("git_dir", root + "/Git"));
+                  setToken.setText(prefs.getString("git_token", ""));
+                  setHidden.setChecked(prefs.getBoolean("show_hidden", true));
+              }
+
+              private void saveSettings() {
+                  String dir = setGitDir.getText().toString().trim();
+                  if (dir.isEmpty()) dir = root + "/Git";
+                  prefs.edit()
+                          .putString("git_dir", dir)
+                          .putString("git_token", setToken.getText().toString().trim())
+                          .putBoolean("show_hidden", setHidden.isChecked())
+                          .apply();
+                  toast("Сохранено");
+                  refresh();
+              }
+
+              // ---------- git ----------
+
+              private void downloadGit() {
+                  final GitRepo g = GitRepo.parse(prefs.getString("git_url", ""));
+                  if (g == null) {
+                      toast("Сначала вставь ссылку на репозиторий");
+                      showPage(PAGE_GIT);
+                      return;
+                  }
+                  final String token = prefs.getString("git_token", "");
+                  File base = new File(prefs.getString("git_dir", root + "/Git"));
+                  File dest = new File(base, g.repo);
+                  int n = 2;
+                  while (dest.exists()) dest = new File(base, g.repo + "_" + (n++));
+                  final File target = dest;
+
+                  showBusy("Скачивание git", g.title());
+                  new Thread(() -> {
+                      File tmp = new File(getCacheDir(), "git_download.zip");
+                      String error = null;
+                      try {
+                          GitRepo.fetch(g, token, tmp, new GitRepo.Progress() {
+                              @Override
+                              public void onBytes(long total) {
+                                  setBusyText("Скачано: " + Formatter.formatFileSize(MainActivity.this, total));
+                              }
+
+                              @Override
+                              public boolean cancelled() {
+                                  return cancelled;
+                              }
+                          });
+                          setBusyText("Распаковка…");
+                          ArchiveUtil.extractZipStripTop(tmp, target);
+                      } catch (Throwable e) {
+                          error = e.getMessage() != null ? e.getMessage() : e.toString();
+                          if (target.exists()) NativeFs.remove(target.getAbsolutePath());
+                      } finally {
+                          tmp.delete();
+                      }
+                      final String err = error;
+                      runOnUiThread(() -> {
+                          hideBusy();
+                          if (err == null) showGitDone(target);
+                          else if (cancelled) toast("Отменено");
+                          else new AlertDialog.Builder(this)
+                                  .setTitle("Не удалось скачать")
+                                  .setMessage(err)
+                                  .setPositiveButton("OK", null)
+                                  .show();
+                      });
+                  }).start();
+              }
+
+              private void showGitDone(File target) {
                   new AlertDialog.Builder(this)
-                          .setTitle("Распаковать архив")
-                          .setMessage("Куда распаковать содержимое?")
-                          .setView(input)
-                          .setNegativeButton("Отмена", null)
-                          .setPositiveButton("Распаковать", (d, w) -> {
-                              String folderName = input.getText().toString().trim();
-                              if (folderName.isEmpty() || folderName.contains("/") || folderName.equals("..")) {
-                                  toast("Некорректное имя папки");
-                                  return;
-                              }
-                              File target = new File(current, folderName);
-                              if (target.exists()) {
-                                  toast("Папка уже существует");
-                                  return;
-                              }
-                              toast("Распаковка…");
-                              new Thread(() -> {
-                                  String message;
-                                  try {
-                                      ArchiveUtils.extract(archive, target);
-                                      message = "Архив распакован";
-                                  } catch (Exception e) {
-                                      message = "Ошибка распаковки: " + e.getMessage();
-                                      deleteRecursively(target);
-                                  }
-                                  final String result = message;
-                                  runOnUiThread(() -> {
-                                      toast(result);
-                                      refresh();
-                                  });
-                              }).start();
-                          }).show();
+                          .setTitle("Готово")
+                          .setMessage("Репозиторий сохранён в:\n" + target.getAbsolutePath())
+                          .setPositiveButton("Открыть в Файлах", (d, w) -> {
+                              current = target.getAbsolutePath();
+                              showPage(PAGE_FILES);
+                          })
+                          .setNegativeButton("OK", null)
+                          .show();
               }
 
-              private void deleteRecursively(File file) {
-                  if (file == null || !file.exists()) return;
-                  File[] children = file.listFiles();
-                  if (children != null) for (File child : children) deleteRecursively(child);
-                  file.delete();
+              private void showBusy(String title, String message) {
+                  cancelled = false;
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.HORIZONTAL);
+                  l.setGravity(Gravity.CENTER_VERTICAL);
+                  l.setPadding(dp(24), dp(16), dp(24), dp(8));
+                  l.addView(new ProgressBar(this));
+                  busyText = new TextView(this);
+                  busyText.setTextColor(Color.WHITE);
+                  busyText.setTextSize(15);
+                  busyText.setText(message);
+                  busyText.setPadding(dp(16), 0, 0, 0);
+                  l.addView(busyText);
+                  busy = new AlertDialog.Builder(this)
+                          .setTitle(title)
+                          .setView(l)
+                          .setCancelable(false)
+                          .setNegativeButton("Отмена", (d, w) -> cancelled = true)
+                          .create();
+                  busy.show();
               }
 
-              private void showSettings() {
-                  String[] actions = {"Информация о приложении", "Текущая папка", "Цвет нижней панели: #303030"};
-                  new AlertDialog.Builder(this).setTitle("Настройки")
-                          .setItems(actions, (d, which) -> {
-                              if (which == 1) toast(current);
-                              else if (which == 0) toast("File Manager");
-                          }).show();
+              private void setBusyText(String s) {
+                  runOnUiThread(() -> {
+                      if (busyText != null) busyText.setText(s);
+                  });
+              }
+
+              private void hideBusy() {
+                  if (busy != null) {
+                      busy.dismiss();
+                      busy = null;
+                  }
               }
 
               // ---------- Разрешения ----------
@@ -1084,11 +1485,13 @@ jobs:
               private void refresh() {
                   pathView.setText(current);
                   items.clear();
+                  boolean showHidden = prefs == null || prefs.getBoolean("show_hidden", true);
                   String[] raw = NativeFs.list(current);
                   if (raw != null) {
                       for (String line : raw) {
                           String[] p = line.split("\t");
                           if (p.length < 4) continue;
+                          if (!showHidden && p[0].startsWith(".")) continue;
                           Item it = new Item();
                           it.name = p[0];
                           it.dir = "1".equals(p[1]);
@@ -1114,7 +1517,13 @@ jobs:
 
               @Override
               public void onBackPressed() {
-                  goBackInside();
+                  // Из приложения кнопкой «назад» выйти нельзя: на «Доме» она ничего не делает.
+                  if (page == PAGE_FILES) {
+                      if (current.equals(root) || current.equals("/")) showPage(PAGE_HOME);
+                      else goUp();
+                  } else if (page == PAGE_SETTINGS || page == PAGE_GIT) {
+                      showPage(PAGE_HOME);
+                  }
               }
 
               private String full(Item it) {
@@ -1159,6 +1568,10 @@ jobs:
                       installApk(f);
                       return;
                   }
+                  if (ArchiveUtil.isArchive(it.name)) {
+                      archiveMenu(f);
+                      return;
+                  }
                   if (TEXT_EXT.contains(ext)) {
                       openText(f);
                       return;
@@ -1170,6 +1583,78 @@ jobs:
                       return;
                   }
                   openExternal(f, mime);
+              }
+
+              private void archiveMenu(File f) {
+                  new AlertDialog.Builder(this)
+                          .setTitle(f.getName())
+                          .setItems(new String[]{"Распаковать", "Посмотреть содержимое"}, (d, w) -> {
+                              if (w == 0) extractArchive(f);
+                              else showArchive(f);
+                          })
+                          .show();
+              }
+
+              private void extractArchive(File f) {
+                  String base = ArchiveUtil.baseName(f.getName());
+                  File dest = new File(current, base);
+                  int n = 1;
+                  while (dest.exists()) dest = new File(current, base + "_" + (n++));
+                  final File target = dest;
+                  final AlertDialog prog = new AlertDialog.Builder(this)
+                          .setMessage("Распаковка…")
+                          .setCancelable(false)
+                          .show();
+                  new Thread(() -> {
+                      final String[] err = {null};
+                      try {
+                          ArchiveUtil.extract(f, target);
+                      } catch (Throwable e) {
+                          err[0] = String.valueOf(e.getMessage());
+                      }
+                      runOnUiThread(() -> {
+                          prog.dismiss();
+                          toast(err[0] == null ? "Распаковано в " + target.getName()
+                                  : "Ошибка: " + err[0]);
+                          refresh();
+                      });
+                  }).start();
+              }
+
+              private void showArchive(File f) {
+                  final AlertDialog prog = new AlertDialog.Builder(this)
+                          .setMessage("Чтение архива…")
+                          .setCancelable(false)
+                          .show();
+                  new Thread(() -> {
+                      final List<String> names = new ArrayList<>();
+                      final String[] err = {null};
+                      try {
+                          names.addAll(ArchiveUtil.list(f));
+                      } catch (Throwable e) {
+                          err[0] = String.valueOf(e.getMessage());
+                      }
+                      runOnUiThread(() -> {
+                          prog.dismiss();
+                          if (err[0] != null) {
+                              toast("Ошибка: " + err[0]);
+                              return;
+                          }
+                          if (names.isEmpty()) {
+                              toast("Архив пуст");
+                              return;
+                          }
+                          List<String> shown = new ArrayList<>(
+                                  names.subList(0, Math.min(names.size(), 500)));
+                          if (names.size() > 500) shown.add("… и ещё " + (names.size() - 500));
+                          new AlertDialog.Builder(this)
+                                  .setTitle(f.getName() + " (" + names.size() + ")")
+                                  .setItems(shown.toArray(new String[0]), null)
+                                  .setPositiveButton("Распаковать", (d, w) -> extractArchive(f))
+                                  .setNegativeButton("Закрыть", null)
+                                  .show();
+                      });
+                  }).start();
               }
 
               private void openText(File f) {
@@ -1308,16 +1793,20 @@ jobs:
                   });
               }
 
-              private void showCreateMenu() {
-                  String[] actions = {"Создать папку", "Создать файл", "Создать zip"};
-                  new AlertDialog.Builder(this)
-                          .setTitle("Создать")
-                          .setItems(actions, (d, which) -> {
-                              if (which == 0) newFolder();
-                              else if (which == 1) newFile();
-                              else newZip();
-                          })
-                          .show();
+              private void showCreateMenu(View anchor) {
+                  PopupMenu pm = new PopupMenu(this, anchor);
+                  pm.getMenu().add(0, 0, 0, "Создать папку");
+                  pm.getMenu().add(0, 1, 1, "Создать файл");
+                  pm.getMenu().add(0, 2, 2, "Создать zip");
+                  pm.setOnMenuItemClickListener(item -> {
+                      switch (item.getItemId()) {
+                          case 0: newFolder(); break;
+                          case 1: newFile(); break;
+                          default: newZip(); break;
+                      }
+                      return true;
+                  });
+                  pm.show();
               }
 
               private void newFolder() {
@@ -1671,55 +2160,49 @@ jobs:
                   android:pathData="M3,10.8 L3,10 Q3,8.5 4.5,8.5 L19.5,8.5 Q21,8.5 21,10 L21,10.8 Z" />
           </vector>
           FM_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_files.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_files.xml' <<'FM_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="26dp"
+              android:height="26dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M10,4H4c-1.1,0 -1.99,0.9 -1.99,2L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8c0,-1.1 -0.9,-2 -2,-2h-8l-2,-2z" />
+          </vector>
+          FM_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_home.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_home.xml' <<'FM_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="26dp"
+              android:height="26dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          FM_EOF
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_nav_settings.xml')"
+          cat > 'app/src/main/res/drawable/ic_nav_settings.xml' <<'FM_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="26dp"
+              android:height="26dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94c0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61L19.14,12.94zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6s3.6,1.62 3.6,3.6S13.98,15.6 12,15.6z" />
+          </vector>
+          FM_EOF
           mkdir -p "$(dirname 'build.gradle.kts')"
           cat > 'build.gradle.kts' <<'FM_EOF'
           plugins {
               id("com.android.application") version "8.5.2" apply false
           }
           FM_EOF
-          mkdir -p "$(dirname 'gradle.properties')"
-          cat > 'gradle.properties' <<'FM_EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=false
-          android.nonTransitiveRClass=true
-          FM_EOF
-          mkdir -p "$(dirname 'settings.gradle.kts')"
-          cat > 'settings.gradle.kts' <<'FM_EOF'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "FileManager"
-          include(":app")
-          FM_EOF
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Accept Android licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.7
-
-      - name: Build debug APK
-        working-directory: proj
-        run: gradle assembleDebug --no-daemon
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: FileManager-apk
-          path: proj/app/build/outputs/apk/debug/*.apk
+          mkdir -p "$(
