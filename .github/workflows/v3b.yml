@@ -977,6 +977,25 @@ jobs:
                   return b;
               }
 
+              /** Круглая синяя кнопка с белым символом. */
+              private TextView circleButton(String text, View.OnClickListener l) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(28);
+                  t.setTextColor(Color.WHITE);
+                  t.setGravity(Gravity.CENTER);
+                  t.setIncludeFontPadding(false);
+                  GradientDrawable circle = new GradientDrawable();
+                  circle.setShape(GradientDrawable.OVAL);
+                  circle.setColor(ACCENT);
+                  t.setBackground(circle);
+                  t.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+                  lp.setMargins(dp(6), dp(3), dp(6), dp(3));
+                  t.setLayoutParams(lp);
+                  return t;
+              }
+
               private void buildUi() {
                   LinearLayout rootLayout = new LinearLayout(this);
                   rootLayout.setOrientation(LinearLayout.VERTICAL);
@@ -995,22 +1014,8 @@ jobs:
                   LinearLayout bar = new LinearLayout(this);
                   bar.setOrientation(LinearLayout.HORIZONTAL);
                   bar.setPadding(dp(8), 0, dp(8), dp(4));
-                  bar.addView(makeButton("↑ Вверх", v -> goUp()));
-                  TextView plus = new TextView(this);
-                  plus.setText("+");
-                  plus.setTextSize(28);
-                  plus.setTextColor(Color.WHITE);
-                  plus.setGravity(Gravity.CENTER);
-                  plus.setIncludeFontPadding(false);
-                  GradientDrawable circle = new GradientDrawable();
-                  circle.setShape(GradientDrawable.OVAL);
-                  circle.setColor(ACCENT);
-                  plus.setBackground(circle);
-                  plus.setOnClickListener(v -> showCreateMenu(v));
-                  LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(48), dp(48));
-                  plp.setMargins(dp(6), dp(3), dp(6), dp(3));
-                  plus.setLayoutParams(plp);
-                  bar.addView(plus);
+                  bar.addView(circleButton("<", v -> goUp()));
+                  bar.addView(circleButton("+", v -> showCreateMenu(v)));
                   pasteBtn = makeButton("Вставить", v -> paste());
                   pasteBtn.setEnabled(false);
                   pasteBtn.setAlpha(0.5f);
@@ -2200,9 +2205,4 @@ jobs:
           </vector>
           FM_EOF
           mkdir -p "$(dirname 'build.gradle.kts')"
-          cat > 'build.gradle.kts' <<'FM_EOF'
-          plugins {
-              id("com.android.application") version "8.5.2" apply false
-          }
-          FM_EOF
-          mkdir -p "$(
+          cat > 'b
