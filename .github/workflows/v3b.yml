@@ -923,11 +923,23 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Build debug APK
+      - name: Build debug APK (with compiler diagnostics)
         working-directory: proj
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --no-daemon --stacktrace --info --warning-mode all 2>&1 | tee ../build-debug.log
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FileManager-build-log
+          path: build-debug.log
+          if-no-files-found: warn
+
+      - name: Upload debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
         with:
           name: FileManager-apk
           path: proj/app/build/outputs/apk/debug/*.apk
